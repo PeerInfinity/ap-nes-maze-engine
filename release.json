@@ -1,0 +1,25 @@
+{
+  "$comment": "The release manifest of PeerInfinity/ap-nes-maze-engine. Written by tools/make-release.mjs in CI after the differential passed; nothing here is hand-edited. `source.commit` is the engine commit every built file came from.",
+  "engine": "ap-nes-maze-engine",
+  "engine_version": "0.1.0",
+  "spec": "1.0",
+  "data_format_version": 1,
+  "source": {
+    "repo": "PeerInfinity/ap-nes-maze-engine",
+    "commit": "a8786d3deaeea98a3035a81bf875fca61926da54"
+  },
+  "toolchain": {
+    "llvm_mos_sdk": "v23.4.0",
+    "llvm_mos_sdk_tarball_sha256": "0b1dbc8a2b15db88a1a400a687ea24cf1a38548c5ba9fdd61a473e4580ba00c1"
+  },
+  "files": {
+    "engine.nes": {
+      "size": 40976,
+      "sha256": "e822b8b689926a5e5954a354924d250b5b79fe6ffe825db8ec0780259e7fc87e"
+    },
+    "engine.layout.json": {
+      "size": 4565,
+      "sha256": "b35a111451ed13f3d32869d5e7650049ea2e23b3ea15ec7158f43a2025e6eb28"
+    }
+  }
+}
