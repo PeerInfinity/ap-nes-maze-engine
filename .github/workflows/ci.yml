@@ -1,0 +1,61 @@
+name: build-and-differential
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build-and-diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Toolchain pin
+        id: tc
+        run: |
+          . ./toolchain.env
+          echo "version=$LLVM_MOS_VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$LLVM_MOS_SHA256" >> "$GITHUB_OUTPUT"
+      - name: Cache the llvm-mos tarball (keyed by version + checksum)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mos/dl
+          key: llvm-mos-${{ steps.tc.outputs.version }}-${{ steps.tc.outputs.sha }}
+      - name: Install llvm-mos (checksum verified)
+        run: scripts/install-llvm-mos.sh "$RUNNER_TEMP/llvm-mos"
+      - name: npm ci (jsnes, pinned)
+        run: npm ci --no-audit --no-fund
+      - name: Fetch the oracle (Archipelago-CC at oracle.pin, sparse)
+        run: scripts/fetch-oracle.sh .oracle
+      - name: Build
+        run: |
+          start=$(date +%s.%N)
+          make LLVM_MOS="$RUNNER_TEMP/llvm-mos/llvm-mos"
+          echo "build seconds: $(echo "$(date +%s.%N) - $start" | bc)"
+          sha256sum build/engine.nes | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Differential (scripts/check.sh)
+        run: scripts/check.sh .oracle
+      - name: Summary
+        if: always()
+        run: |
+          for f in build/diff-*.json; do
+            [ -f "$f" ] && node -e 'const r=require("./"+process.argv[1]);console.log(`${process.argv[1]}: ${JSON.stringify(r.total)} header=${r.header?.prg_offset} data=${r.data_bytes}/${r.data_slot_capacity}`)' "$f" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: engine-${{ github.sha }}
+          path: |
+            build/engine.nes
+            build/engine.layout.json
+            build/diff-*.json
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,14 @@
+{
+  "name": "ap-nes-maze-engine",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Generic NES (MMC3) maze engine and its differential harness",
+  "scripts": {
+    "diff": "node harness/diff.mjs"
+  },
+  "devDependencies": {
+    "jsnes": "3.1.0"
+  }
+}
