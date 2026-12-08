@@ -57,5 +57,53 @@ jobs:
             build/engine.nes
             build/engine.layout.json
             build/diff-*.json
+            LICENSE
+            licenses/
           if-no-files-found: warn
           retention-days: 30
+  # Publish the built files to the orphan `release` branch (built files only: the
+  # swfrecomp-browser pattern). Only on main, only after build + differential passed.
+  # No GitHub Release, no Pages. Append-only: never force-pushed, so every gitlink a
+  # consumer pinned stays reachable.
+  release:
+    needs: build-and-diff
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-${{ github.sha }}
+          path: .
+      - name: Commit the release tree to the release branch
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rel="$RUNNER_TEMP/rel"
+          if git ls-remote --exit-code --heads origin release >/dev/null; then
+            git fetch -q --no-tags origin release
+            git worktree add -q --detach "$rel" FETCH_HEAD
+          else
+            git worktree add -q --detach "$rel"
+            git -C "$rel" checkout -q --orphan release-new
+          fi
+          find "$rel" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          node tools/make-release.mjs build "$rel" "$GITHUB_SHA"
+          git -C "$rel" add -A
+          if git -C "$rel" rev-parse -q --verify HEAD >/dev/null && git -C "$rel" diff --cached --quiet; then
+            echo "release tree unchanged; nothing to publish"; exit 0
+          fi
+          ver=$(node -p 'require(process.argv[1]).engine_version' "$rel/release.json")
+          git -C "$rel" commit -q -m "Release: engine $ver from ${GITHUB_SHA}"
+          git -C "$rel" push -q origin HEAD:refs/heads/release
+          echo "release branch -> $(git -C "$rel" rev-parse HEAD) (engine $ver from $GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"

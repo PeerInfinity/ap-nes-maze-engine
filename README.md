@@ -24,6 +24,16 @@ HUD and art are stubbed (`layout.json` → `features_stubbed`).
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |
 | `scripts/install-llvm-mos.sh`, `toolchain.env` | The pinned llvm-mos release and its checksum. |
+| `tools/make-release.mjs`, `release/README.md` | The release tree (below) from a finished build. |
+| `licenses/llvm-mos-sdk-LICENSE` | The llvm-mos SDK's LICENSE at the pinned version (sha256 `39ea21bd…2e50`): the licences of the runtime linked into `engine.nes`. |
+
+## The `release` branch
+
+CI's `release` job (push to `main` only, after the build and the differential passed) commits
+`engine.nes`, `engine.layout.json`, `release.json` (source commit, toolchain pin, each file's
+size and sha256), `LICENSE` and `licenses/` to the orphan `release` branch: built files only,
+one commit per `main` commit, append-only (never force-pushed). Consumers track that branch as
+a submodule (Archipelago-CC: `frontend/modules/nesRom/engine/`). No GitHub Release, no Pages.
 
 ## The oracle
 
@@ -44,5 +54,6 @@ scripts/check.sh .oracle
 ## Licences
 
 MIT (this repository). llvm-mos and its SDK: Apache-2.0 with LLVM exceptions; the SDK's
-runtime (crt0, neslib) is linked into `engine.nes`. jsnes (dev dependency, the harness
+runtime (crt0, neslib) is linked into `engine.nes`, and the SDK's LICENSE (which also carries the
+cc65 and MIT notices for those libraries) ships in `licenses/` and on the release branch. jsnes (dev dependency, the harness
 only): Apache-2.0.
