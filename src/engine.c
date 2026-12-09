@@ -1,22 +1,20 @@
 /*
- * ap-nes-maze-engine v0.1 (S2 skeleton): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.2 (S3b): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
- * (stepPacked, gateOpen, arrive) and ruleBytecode.js (evalBytecode), at the commit
- * pinned in oracle.pin. The step, the gate check and the interpreter below are
- * TRANSCRIBED from them line by line; every place the C has to differ is marked
- * "DIFFERS:" and listed in the S2 as-built.
+ * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
+ * engineInput, engineCommand, engineApplyItem) and ruleBytecode.js (evalBytecode).
+ * The functions below are TRANSCRIBED from them; every place the C has to differ is
+ * marked "DIFFERS:" and listed in the as-builts (S2, S3b).
  *
  * The world data is APMZ v1 (packWorld.js) in the data slot (PRG bank 0, $8000).
- * The mailbox protocol is spec v1.0 sections 4 and 6.1; section 6.2 is ARRIVE only.
- * Every address comes from layout.json via build/layout.h.
+ * The mailbox protocol is spec v1.0: section 6.1 (boot, restore window), 6.2 (exits:
+ * EXIT_TAKEN, EXIT_PENDING, ARRIVE / PARK / STAY), 6.3 (the item ring), 6.4 (location
+ * checks), 8 (the vanilla fallback) and 4's goal flag. Every address comes from
+ * layout.json via build/layout.h.
  *
- * STUBBED in v0.1 (named in layout.json "features_stubbed"): item pickup and location
- * checks (a location cell is only reported in the debug mirror), the item ring (the
- * inventory comes from the harness-inventory block at attach), EXIT_PENDING / PARK /
- * STAY (an exit cell is only reported; PARK and STAY are acked and ignored), the
- * vanilla fallback (a boot with no host parks in VANILLA and does nothing), the HUD
- * and art (one flat placeholder tile per cell kind).
+ * STUBBED in v0.2 (layout.json "features_stubbed"): facing (always 0), persist (no
+ * persist bits in v1 data), the HUD and art (one flat placeholder tile per cell kind).
  */
 #include <stdint.h>
 #include <neslib.h>
@@ -42,33 +40,45 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define OP_FALSE 0x05
 #define MAX_STACK 16
 
+#define GATE_MODE_ROM_RULES 0
 #define GATE_MODE_HOST_GATES 1
+#define COUNT_MAX 255
 
 /* ---- RAM (PRG-RAM blocks from layout.json) ---- */
 #define MB ((volatile uint8_t *)MAILBOX_ADDR)
 #define DBG ((volatile uint8_t *)DBG_ADDR)
-#define HINV ((volatile uint8_t *)HINV_ADDR)
 
 static uint16_t rd16(uint16_t off) { return (uint16_t)D[off] | ((uint16_t)D[off + 1] << 8); }
 
 /* header fields, read once at boot */
 static uint16_t room_count, item_count, location_count, entrance_count, gate_count;
+static uint16_t start_entrance, goal_item;
 static uint16_t off_rooms, off_entrances, off_gates, off_bytecode;
-static uint16_t mb_off_gates; /* spec 5: the host's gate bits, after ring + loc_checked + loc_known + persist */
+/* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
+static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
-/* engine state: packedStepper's { room, x, y, turn } + the held counts */
+/* engine state: packedStepper's createEngine record (room, x, y, turn, fromX/Y, counts, ...) */
 static uint16_t s_room;
 static uint8_t s_x, s_y;
+static uint8_t s_from_x, s_from_y;
 static uint32_t s_turn;
 static uint8_t inv[256]; /* counts[itemId], index 0 unused */
 static uint8_t rom_state;
+static uint8_t vanilla; /* this boot is VANILLA (spec 8): no host */
 static uint8_t gate_mode;
 static uint8_t engine_error;
+static uint8_t goal;
+static uint8_t loc_seq, event_seq;
+static uint16_t items_processed;
+static uint16_t pending_exit;
 
 /* reporting (debug mirror) */
 static uint8_t last_input = 0xFF, last_refused;
 static uint16_t n_inputs, n_refusals;
 static uint16_t last_loc, last_exit, last_exit_entrance;
+static uint16_t last_loc_item; /* stepPacked's locItem: the location's vanilla item (overlay arg2) */
+static uint8_t last_cmd, last_cmd_done;
+static uint16_t n_cmds, n_loc_new, n_vanilla_grants, n_ring_unknown;
 
 static void fail(uint8_t err) {
     if (!engine_error) engine_error = err;
@@ -139,6 +149,7 @@ static const int8_t DY[4] = {-1, 0, 1, 0};
 /* ---- packedStepper.js stepPacked, transcribed. Returns 1 accepted, 0 refused. ---- */
 static uint8_t step_packed(uint8_t input) {
     last_loc = 0;
+    last_loc_item = 0;
     last_exit = 0;
     last_exit_entrance = 0;
     if (input == IN_WAIT) {
@@ -155,7 +166,7 @@ static uint8_t step_packed(uint8_t input) {
     if ((D[rd16(re + 4) + (cell >> 3)] >> (cell & 7)) & 1) return 0;
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
-    uint16_t loc = 0, exit = 0, exit_entrance = 0;
+    uint16_t loc = 0, loc_item = 0, exit = 0, exit_entrance = 0;
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
         if (D[o] != cell) continue;
@@ -164,6 +175,7 @@ static uint8_t step_packed(uint8_t input) {
             if (!gate_open(rd16(o + 2))) return 0;
         } else if (kind == KIND_LOCATION) {
             loc = rd16(o + 2);
+            loc_item = rd16(o + 4);
         } else if (kind == KIND_EXIT) {
             exit = rd16(o + 2);
             exit_entrance = rd16(o + 4);
@@ -173,6 +185,7 @@ static uint8_t step_packed(uint8_t input) {
     s_y = (uint8_t)ny;
     s_turn += 1;
     last_loc = loc;
+    last_loc_item = loc_item;
     last_exit = exit;
     last_exit_entrance = exit_entrance;
     return 1;
@@ -188,12 +201,25 @@ static void arrive(uint16_t entrance_id) {
 
 /* ---- mailbox helpers ---- */
 static void mb_put16(uint8_t off, uint16_t v) { MB[off] = (uint8_t)v; MB[off + 1] = (uint8_t)(v >> 8); }
+static uint16_t mb_get16(uint8_t off) { return (uint16_t)MB[off] | ((uint16_t)MB[off + 1] << 8); }
 static void mb_put32(uint8_t off, uint32_t v) {
     MB[off] = (uint8_t)v; MB[off + 1] = (uint8_t)(v >> 8); MB[off + 2] = (uint8_t)(v >> 16); MB[off + 3] = (uint8_t)(v >> 24);
 }
 static void dbg_put16(uint16_t off, uint16_t v) { DBG[off] = (uint8_t)v; DBG[off + 1] = (uint8_t)(v >> 8); }
 
 static uint16_t bit_bytes(uint16_t n) { return (n + 7) >> 3; }
+
+/* The player's place in the mailbox (spec 4): region_id, player_x/y. */
+static void mb_put_place(void) {
+    mb_put16(MB_REGION_ID, s_room);
+    MB[MB_PLAYER_X] = s_x;
+    MB[MB_PLAYER_Y] = s_y;
+}
+
+static void set_state(uint8_t st) {
+    rom_state = st;
+    MB[MB_ROM_STATE] = st;
+}
 
 /* ---- the debug mirror: a seqlock, written at the end of every frame ---- */
 static void mirror_update(void) {
@@ -233,6 +259,18 @@ static void mirror_update(void) {
     DBG[DBG_ROOM_GATE_N] = room_gates;
     for (uint16_t i = 0; i < 256; i++) DBG[DBG_INVENTORY + i] = inv[i];
     DBG[DBG_ENGINE_ERROR] = engine_error;
+    DBG[DBG_GOAL] = goal;
+    dbg_put16(DBG_ITEMS_PROCESSED, items_processed);
+    DBG[DBG_FROM_X] = s_from_x;
+    DBG[DBG_FROM_Y] = s_from_y;
+    dbg_put16(DBG_PENDING_EXIT, pending_exit);
+    DBG[DBG_LAST_CMD] = last_cmd;
+    DBG[DBG_LAST_CMD_DONE] = last_cmd_done;
+    dbg_put16(DBG_CMDS, n_cmds);
+    dbg_put16(DBG_LOC_NEW, n_loc_new);
+    dbg_put16(DBG_VANILLA_GRANTS, n_vanilla_grants);
+    dbg_put16(DBG_RING_UNKNOWN, n_ring_unknown);
+    DBG[DBG_VANILLA] = vanilla;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -255,6 +293,8 @@ static uint8_t cell_tile(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
     return TILE_FLOOR;
 }
 
+static uint8_t prev_pad; /* the pad at the last poll: an input is a new press (an edge) */
+
 static void draw_room(void) {
     ppu_off();
     vram_adr(NAMETABLE_A);
@@ -270,17 +310,165 @@ static void draw_room(void) {
         }
     }
     ppu_on_all();
+    /* ppu_off / ppu_on_all each wait for a frame, so the pad was not polled while the room
+     * was drawn: read it now, or a release in those frames is missed and the next press of
+     * the same button is no edge (found by the S3b vanilla walk: an exit taken inside
+     * handle_input). A press made while the room is drawn is not an input. */
+    prev_pad = pad_poll(0);
 }
 
 static void draw_player(void) {
     oam_clear();
-    if (rom_state != RS_PLAYING) return;
+    if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
     const uint8_t px = (uint8_t)((ROOM_OX + s_x * 2) * 8);
     const uint8_t py = (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1);
     oam_spr(px, py, TILE_WALL, 0);
     oam_spr(px + 8, py, TILE_WALL, 0);
     oam_spr(px, py + 8, TILE_WALL, 0);
     oam_spr(px + 8, py + 8, TILE_WALL, 0);
+}
+
+/* ---- packedStepper.js engine loop, transcribed ---- */
+
+/* engineCheckGoal: goal = 1 once the header's goal item is held; never cleared. goal_item 0
+ * (no item goal, e.g. a constant-true completion) -> never set (S3b spec delta, section 4). */
+static void check_goal(void) {
+    if (goal_item != 0 && goal_item <= item_count && inv[goal_item] >= 1 && !goal) {
+        goal = 1;
+        MB[MB_GOAL] = 1;
+    }
+}
+
+/* engineGrant: +1, saturating at COUNT_MAX; an id outside 1..item_count grants nothing. */
+static void grant(uint16_t item) {
+    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) inv[item] += 1;
+    check_goal();
+}
+
+/* engineArrive: refuses an id outside 1..entrance_count (returns 0). */
+static uint8_t engine_arrive(uint16_t entrance_id) {
+    if (entrance_id < 1 || entrance_id > entrance_count) return 0;
+    arrive(entrance_id);
+    pending_exit = 0;
+    set_state(vanilla ? RS_VANILLA : RS_PLAYING);
+    mb_put_place();
+    draw_room();
+    return 1;
+}
+
+/* spec 6.3: apply every slot the host has sent, at a safe point (between steps, PLAYING only).
+ * engineApplyItem per slot. A ring id this ROM does not know (0, above item_count, the reserved
+ * 0x8000+ shared ids) is processed and grants nothing. */
+static void apply_ring(void) {
+    const uint16_t sent = mb_get16(MB_ITEMS_SENT);
+    while (items_processed != sent) {
+        const uint16_t slot = mb_off_ring + (uint16_t)((items_processed & (RING_SLOTS - 1)) * 4);
+        const uint16_t item = (uint16_t)MB[slot] | ((uint16_t)MB[slot + 1] << 8);
+        if (item == 0 || item > item_count) n_ring_unknown += 1;
+        grant(item);
+        items_processed += 1;
+        mb_put16(MB_ITEMS_PROCESSED, items_processed);
+    }
+}
+
+/* engineCommand (spec 6.2). Any command is acked; one the state does not take is ignored. */
+static void handle_command(void) {
+    const uint8_t seq = MB[MB_CMD_SEQ]; /* sequence byte first, then the payload (spec 1) */
+    if (seq == MB[MB_CMD_ACK]) return;
+    const uint8_t cmd = MB[MB_CMD];
+    const uint16_t arg = mb_get16(MB_CMD_ARG);
+    uint8_t done = 0;
+    if (!vanilla) {
+        const uint8_t st = rom_state;
+        if (cmd == CMD_ARRIVE) {
+            /* ARRIVE in AWAIT_ARRIVAL, as the answer to an exit, as a host warp while PLAYING,
+             * or to leave PARKED. */
+            if (st == RS_AWAIT_ARRIVAL || st == RS_PLAYING || st == RS_EXIT_PENDING || st == RS_PARKED) {
+                done = engine_arrive(arg);
+            }
+        } else if (cmd == CMD_PARK) {
+            /* PARK while PLAYING, or as the answer to an exit (another ROM): blank and wait. */
+            if (st == RS_PLAYING || st == RS_EXIT_PENDING) {
+                pending_exit = 0;
+                set_state(RS_PARKED);
+                ppu_off();
+                done = 1;
+            }
+        } else if (cmd == CMD_STAY) {
+            /* STAY: the exit is refused; back on the cell the step left. The step stays counted. */
+            if (st == RS_EXIT_PENDING) {
+                s_x = s_from_x;
+                s_y = s_from_y;
+                pending_exit = 0;
+                set_state(RS_PLAYING);
+                mb_put_place();
+                done = 1;
+            }
+        }
+    }
+    last_cmd = cmd;
+    last_cmd_done = done;
+    n_cmds += 1;
+    MB[MB_CMD_ACK] = seq;
+}
+
+/* engineInput: stepPacked, then 6.4 (loc_checked; VANILLA grants the vanilla item), then
+ * 6.2 (host: EXIT_TAKEN + EXIT_PENDING; VANILLA: ARRIVE(vanilla_entrance)). */
+static void handle_input(void) {
+    const uint8_t pad = pad_poll(0);
+    const uint8_t pressed = pad & (uint8_t)~prev_pad;
+    prev_pad = pad;
+    uint8_t in;
+    if (pressed & PAD_UP) in = IN_N;
+    else if (pressed & PAD_RIGHT) in = IN_E;
+    else if (pressed & PAD_DOWN) in = IN_S;
+    else if (pressed & PAD_LEFT) in = IN_W;
+    else if (pressed & PAD_A) in = IN_WAIT;
+    else return;
+    /* spec 4: gate_mode is read at every step; spec 8: VANILLA is ROM_RULES */
+    gate_mode = vanilla ? GATE_MODE_ROM_RULES : MB[MB_GATE_MODE];
+    n_inputs += 1;
+    last_input = in;
+    const uint8_t fx = s_x, fy = s_y;
+    if (!step_packed(in)) {
+        last_refused = 1; /* spec 10: a refused move is not a step */
+        n_refusals += 1;
+        return;
+    }
+    last_refused = 0;
+    s_from_x = fx;
+    s_from_y = fy;
+    mb_put32(MB_STEP, s_turn);
+    mb_put_place();
+    if (last_loc != 0) {
+        /* 6.4: the bit, then loc_seq; a location loc_checked or loc_known already has is done */
+        const uint16_t i = last_loc - 1;
+        const uint16_t b = i >> 3;
+        const uint8_t m = (uint8_t)(1 << (i & 7));
+        if (((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) == 0) {
+            MB[mb_off_loc_checked + b] |= m;
+            loc_seq += 1;
+            MB[MB_LOC_SEQ] = loc_seq;
+            n_loc_new += 1;
+            if (vanilla && last_loc_item != 0) {
+                grant(last_loc_item);
+                n_vanilla_grants += 1;
+            }
+        }
+    }
+    if (last_exit != 0) {
+        if (vanilla) {
+            if (last_exit_entrance != 0) engine_arrive(last_exit_entrance);
+        } else {
+            /* 6.2 step 2: the payload, then event_seq, then EXIT_PENDING (input frozen) */
+            MB[MB_EVENT_TYPE] = EV_EXIT_TAKEN;
+            mb_put16(MB_EVENT_ARG, last_exit);
+            event_seq += 1;
+            MB[MB_EVENT_SEQ] = event_seq;
+            pending_exit = last_exit;
+            set_state(RS_EXIT_PENDING);
+        }
+    }
 }
 
 /* ---- boot (spec 6.1 step 1) ---- */
@@ -292,17 +480,21 @@ static uint8_t data_ok(void) {
     location_count = rd16(0x0A);
     entrance_count = rd16(0x0E);
     gate_count = rd16(0x10);
+    start_entrance = rd16(0x12);
+    goal_item = rd16(0x14);
     off_rooms = rd16(0x16);
     off_entrances = rd16(0x1A);
     off_gates = rd16(0x1C);
     off_bytecode = rd16(0x1E);
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
-    /* DIFFERS: ids are u16 in the data; v0.1 holds counts in a 256-byte array and the
+    /* DIFFERS: ids are u16 in the data; v0.x holds counts in a 256-byte array and the
      * mirror's gate bits in 32 bytes, so it refuses worlds over 255 items / 256 gates. */
     if (item_count > 255) { fail(ERR_TOO_MANY_ITEMS); return 0; }
     if (gate_count > 256) { fail(ERR_TOO_MANY_GATES); return 0; }
-    /* apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
-    mb_off_gates = 64 + RING_SLOTS * 4 + 2 * bit_bytes(location_count);
+    mb_off_ring = 64;
+    mb_off_loc_checked = mb_off_ring + RING_SLOTS * 4;
+    mb_off_loc_known = mb_off_loc_checked + bit_bytes(location_count);
+    mb_off_gates = mb_off_loc_known + bit_bytes(location_count);
     if (mb_off_gates + bit_bytes(gate_count) > MAILBOX_MAX) { fail(ERR_MAILBOX_TOO_BIG); return 0; }
     return 1;
 }
@@ -324,58 +516,9 @@ static void frame_tick(void) {
     mb_put32(MB_TICK, tick);
 }
 
-static void handle_command(void) {
-    const uint8_t seq = MB[MB_CMD_SEQ]; /* sequence byte first, then the payload (spec 1) */
-    if (seq == MB[MB_CMD_ACK]) return;
-    const uint8_t cmd = MB[MB_CMD];
-    const uint16_t arg = (uint16_t)MB[MB_CMD_ARG] | ((uint16_t)MB[MB_CMD_ARG + 1] << 8);
-    /* ARRIVE in AWAIT_ARRIVAL, or while PLAYING (a host-forced warp, spec 6.2).
-     * PARK and STAY are STUBBED: acked and ignored, like any other command.
-     * DIFFERS: packedStepper.arrive takes any id; an entrance outside 1..entrance_count
-     * is acked and ignored here. */
-    if (cmd == 1 && (rom_state == RS_AWAIT_ARRIVAL || rom_state == RS_PLAYING) && arg >= 1 && arg <= entrance_count) {
-        arrive(arg);
-        rom_state = RS_PLAYING;
-        mb_put16(MB_REGION_ID, s_room);
-        MB[MB_PLAYER_X] = s_x;
-        MB[MB_PLAYER_Y] = s_y;
-        MB[MB_ROM_STATE] = rom_state;
-        draw_room();
-    }
-    MB[MB_CMD_ACK] = seq;
-}
-
-static uint8_t prev_pad;
-static void handle_input(void) {
-    const uint8_t pad = pad_poll(0);
-    const uint8_t pressed = pad & (uint8_t)~prev_pad;
-    prev_pad = pad;
-    uint8_t in;
-    if (pressed & PAD_UP) in = IN_N;
-    else if (pressed & PAD_RIGHT) in = IN_E;
-    else if (pressed & PAD_DOWN) in = IN_S;
-    else if (pressed & PAD_LEFT) in = IN_W;
-    else if (pressed & PAD_A) in = IN_WAIT;
-    else return;
-    /* spec 4: gate_mode is read at every step */
-    gate_mode = MB[MB_GATE_MODE];
-    n_inputs += 1;
-    last_input = in;
-    if (step_packed(in)) {
-        last_refused = 0;
-        mb_put32(MB_STEP, s_turn);
-        MB[MB_PLAYER_X] = s_x;
-        MB[MB_PLAYER_Y] = s_y;
-        mb_put16(MB_REGION_ID, s_room);
-    } else {
-        last_refused = 1; /* spec 10: a refused move is not a step */
-        n_refusals += 1;
-    }
-}
-
 int main(void) {
     mmc3_init();
-    /* spec 6.1.1. DIFFERS (spec gap, see as-built): no BATTERY_MAILBOX, but PRG-RAM
+    /* spec 6.1.1. DIFFERS (spec gap, see the S2 as-built): no BATTERY_MAILBOX, but PRG-RAM
      * survives a soft reset, so a valid block keeps its nonce; a cold RAM starts from 0. */
     uint8_t nonce = 0;
     if (MB[MB_MB_MAGIC] == 'A' && MB[MB_MB_MAGIC + 1] == 'P' && MB[MB_MB_MAGIC + 2] == 'M' &&
@@ -383,7 +526,9 @@ int main(void) {
         nonce = MB[MB_BOOT_NONCE];
     }
     for (uint16_t i = 0; i < MAILBOX_MAX; i++) MB[i] = 0; /* rom_state = BOOTING */
-    for (uint16_t i = 0; i < 0x140; i++) DBG[i] = 0;
+    for (uint16_t i = 0; i < DBG_SIZE; i++) DBG[i] = 0;
+    /* spec 6.3: the inventory is exactly the applied items, zeroed with the mailbox */
+    for (uint16_t i = 0; i < 256; i++) inv[i] = 0;
     nonce += 1;
     if (nonce == 0) nonce = 1;
     MB[MB_BOOT_NONCE] = nonce;
@@ -408,8 +553,7 @@ int main(void) {
         pal_bg(PAL_ERR);
         for (;;) { frame_tick(); mirror_update(); }
     }
-    rom_state = RS_BOOT_WAIT;
-    MB[MB_ROM_STATE] = rom_state;
+    set_state(RS_BOOT_WAIT);
     mirror_update();
 
     /* spec 6.1.2: the restore window */
@@ -418,24 +562,27 @@ int main(void) {
         frame_tick();
         if (MB[MB_HOST_ACK] == nonce) break;
         if (++waited >= BOOT_WAIT_FRAMES) {
-            rom_state = RS_VANILLA; /* STUBBED: the vanilla fallback; v0.1 parks here */
-            MB[MB_ROM_STATE] = rom_state;
-            for (;;) { frame_tick(); mirror_update(); }
+            /* spec 6.1.5 + 8: no host this boot. ROM_RULES, start at start_entrance. */
+            vanilla = 1;
+            gate_mode = GATE_MODE_ROM_RULES;
+            set_state(RS_VANILLA);
+            engine_arrive(start_entrance);
+            break;
         }
     }
-    /* spec 6.1.4: read gate_mode (persist: none in v1 data); the S2 stand-in for the ring */
-    gate_mode = MB[MB_GATE_MODE];
-    if (HINV[0] == HINV_ENABLE_MAGIC) {
-        for (uint16_t i = 1; i <= item_count; i++) inv[i] = HINV[i];
+    if (!vanilla) {
+        /* spec 6.1.4: read gate_mode (persist: none in v1 data), then wait for ARRIVE */
+        gate_mode = MB[MB_GATE_MODE];
+        set_state(RS_AWAIT_ARRIVAL);
     }
-    rom_state = RS_AWAIT_ARRIVAL;
-    MB[MB_ROM_STATE] = rom_state;
     mirror_update();
 
     for (;;) {
         frame_tick();
         handle_command();
-        if (rom_state == RS_PLAYING) handle_input();
+        if (rom_state == RS_PLAYING) apply_ring();
+        if (rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0)) handle_input();
+        else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
         draw_player();
         mirror_update();
     }

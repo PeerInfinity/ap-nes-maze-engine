@@ -22,15 +22,19 @@
  * Per inventory of the lattice (every count 0..max of every item a gate names, so the
  * all-zero inventory is always first), one fresh boot:
  *   1. boot: pin BOOTING -> BOOT_WAIT, then the spec 6.1 host side (loc_known,
- *      gate_mode, gates, the harness inventory, items_sent = 0, host_ack LAST) and pin
- *      AWAIT_ARRIVAL, then ARRIVE(start_entrance) and pin PLAYING at arrive(start);
+ *      gate_mode, gates, items_sent = 0, host_ack LAST) and pin AWAIT_ARRIVAL, then
+ *      ARRIVE(start_entrance) and pin PLAYING at arrive(start); then the inventory is
+ *      sent through the item ring (spec 6.3; v0.2 replaced S2's harness-inventory block)
+ *      and the ROM must apply every slot (items_processed = items_sent);
  *   2. N seeded random inputs (N/E/S/W/WAIT), one joypad press each; after every
  *      input the debug mirror must equal stepPacked: room, x, y, step, refusal,
  *      location, exit, exit entrance, gate_open bits of the room's gates, inventory,
  *      rom_state, gate_mode, no engine error; and the mailbox's step, region_id,
- *      player_x/y must agree. An accepted step onto an exit cell is answered by the
- *      host with ARRIVE(the exit's vanilla entrance), a forced warp (spec 6.2: ARRIVE
- *      is accepted while PLAYING), so the walk covers every room it can reach.
+ *      player_x/y must agree; a location cell sets its loc_checked bit (spec 6.4). An
+ *      accepted step onto an exit cell raises EXIT_TAKEN and EXIT_PENDING (spec 6.2);
+ *      the host acks the event and answers ARRIVE(the exit's vanilla entrance), so the
+ *      walk covers every room it can reach. The fuller S3b differential (sphere walks,
+ *      random grants, PARK/STAY, vanilla) lives in Archipelago-CC (scripts/nesrom/).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -71,7 +75,6 @@ const RS = L.rom_states;
 const PRG_RAM = 0x6000;
 const MB_BASE = PRG_RAM + n(L.mailbox.offset);
 const DBG_BASE = PRG_RAM + n(L.debug_mirror.offset);
-const HINV_BASE = PRG_RAM + n(L.harness_inventory.offset);
 const BUTTON = { UP: Controller.BUTTON_UP, RIGHT: Controller.BUTTON_RIGHT, DOWN: Controller.BUTTON_DOWN, LEFT: Controller.BUTTON_LEFT, A: Controller.BUTTON_A };
 const INPUT_NAMES = ['N', 'E', 'S', 'W', 'WAIT'];
 
@@ -191,13 +194,12 @@ function runOne(invIndex, inv, gateMode) {
     for (let i = 0; i < mbl.sizes.loc_known; i++) setMb(mbl.offsets.loc_known + i, 0);
     setMb(MBF.gate_mode, gateMode);
     if (gateMode === 1) for (let i = 0; i < mbl.sizes.gates; i++) setMb(mbl.offsets.gates + i, gateBits[i]);
-    mem[HINV_BASE] = n(L.harness_inventory.enable_magic);
-    for (let id = 1; id <= t.itemCount; id++) mem[HINV_BASE + id] = counts[id];
     setMb(MBF.items_sent, 0); setMb(MBF.items_sent + 1, 0);
     setMb(MBF.host_ack, nonce);
     until(() => mb(MBF.rom_state) === RS.AWAIT_ARRIVAL, 5, 'AWAIT_ARRIVAL');
 
     let cmdSeq = 0;
+    let eventSeq = 0;
     const sendArrive = (entrance) => {
         setMb(MBF.cmd_arg, entrance & 0xFF); setMb(MBF.cmd_arg + 1, entrance >> 8);
         setMb(MBF.cmd, 1);
@@ -211,6 +213,19 @@ function runOne(invIndex, inv, gateMode) {
     sendArrive(t.startEntrance);
     const playing = mb(MBF.rom_state) === RS.PLAYING;
     if (!playing) divergences.push({ at: 'arrive(start)', rom_state: mb(MBF.rom_state) });
+    // spec 6.3: the inventory through the ring, slot items_sent mod ring_slots, then items_sent
+    let sent = 0;
+    for (let id = 1; id <= t.itemCount; id++) {
+        for (let c = 0; c < counts[id]; c++) {
+            const at = mbl.offsets.ring + (sent % L.ring_slots) * 4;
+            setMb(at, id & 0xFF); setMb(at + 1, id >> 8); setMb(at + 2, 0); setMb(at + 3, 0);
+            sent += 1;
+            setMb(MBF.items_sent, sent & 0xFF); setMb(MBF.items_sent + 1, sent >> 8);
+            if (sent % L.ring_slots === 0) until(() => mb16(MBF.items_processed) === sent, 10, 'ring drained');
+        }
+    }
+    until(() => mb16(MBF.items_processed) === sent && stableMirror(), 10, `items_processed ${sent}`);
+    frame();
 
     const expectGateBits = (room) => {
         const bits = new Uint8Array(n(L.debug_mirror.fields.gate_bits_size));
@@ -222,6 +237,7 @@ function runOne(invIndex, inv, gateMode) {
         }
         return bits;
     };
+    const locBit = (id) => (mb(mbl.offsets.loc_checked + ((id - 1) >> 3)) >> ((id - 1) & 7)) & 1;
     const compare = (k, label, expect) => {
         const got = {
             rom_state: dbg(DBF.rom_state), room: dbg16(DBF.room), x: dbg(DBF.x), y: dbg(DBF.y), step: dbg32(DBF.step),
@@ -230,11 +246,17 @@ function runOne(invIndex, inv, gateMode) {
             mb_step: mb32(MBF.step), mb_region: mb16(MBF.region_id), mb_x: mb(MBF.player_x), mb_y: mb(MBF.player_y), mb_state: mb(MBF.rom_state),
         };
         const want = {
-            rom_state: RS.PLAYING, room: expect.room, x: expect.x, y: expect.y, step: expect.turn,
+            rom_state: expect.state ?? RS.PLAYING, room: expect.room, x: expect.x, y: expect.y, step: expect.turn,
             refused: expect.refused, loc: expect.loc, exit: expect.exit, exitEntrance: expect.exitEntrance,
             gate_mode: gateMode, engine_error: 0,
-            mb_step: expect.turn, mb_region: expect.room, mb_x: expect.x, mb_y: expect.y, mb_state: RS.PLAYING,
+            mb_step: expect.turn, mb_region: expect.room, mb_x: expect.x, mb_y: expect.y, mb_state: expect.state ?? RS.PLAYING,
         };
+        if (expect.loc) { got.loc_checked = locBit(expect.loc); want.loc_checked = 1; }
+        if (expect.state === RS.EXIT_PENDING) {
+            got.event = [mb(MBF.event_type), mb16(MBF.event_arg), mb(MBF.event_seq)];
+            want.event = [1, expect.exit, eventSeq];
+            got.event = got.event.join(); want.event = want.event.join();
+        }
         const bad = Object.keys(want).filter((f) => got[f] !== want[f]);
         const gb = expectGateBits(expect.room);
         for (let i = 0; i < gb.length; i++) if (dbg(DBF.gate_bits + i) !== gb[i]) { bad.push(`gate_bits[${i}]`); break; }
@@ -276,10 +298,12 @@ function runOne(invIndex, inv, gateMode) {
         } else {
             tally.accepted += 1;
             if (want.loc) tally.locations += 1;
-            compare(k, INPUT_NAMES[input], { ...want, refused: 0 });
+            if (want.exit) eventSeq = (eventSeq + 1) & 0xFF;
+            compare(k, INPUT_NAMES[input], { ...want, refused: 0, state: want.exit ? RS.EXIT_PENDING : RS.PLAYING });
             s = { room: want.room, x: want.x, y: want.y, turn: want.turn };
             if (want.exit && want.exitEntrance) {
                 s = arrive(t, want.exitEntrance, s.turn);
+                setMb(MBF.event_ack, mb(MBF.event_seq));
                 sendArrive(want.exitEntrance);
                 tally.warps += 1;
                 tally.rooms.add(s.room);
@@ -314,7 +338,7 @@ for (const gm of GATE_MODES) {
         total.gate_passes += res.gate_passes ?? 0; total.gate_refusals += res.gate_refusals ?? 0;
         total.divergences += res.divergences.length;
         const tag = res.divergences.length ? 'DIVERGED' : 'ok';
-        console.log(`${tag} ${WORLD} ${res.gate_mode} inv=${JSON.stringify(res.inventory)} moves=${res.moves} accepted=${res.accepted} refused=${res.refused} gate_passes=${res.gate_passes} gate_refusals=${res.gate_refusals} waits=${res.waits} warps=${res.warps} rooms=${res.rooms} frames=${res.frames} boot=[${(res.transitions ?? []).join(' -> ')}]`);
+        console.log(`${tag} ${WORLD} ${res.gate_mode} inv=${JSON.stringify(res.inventory)} moves=${res.moves} accepted=${res.accepted} refused=${res.refused} gate_passes=${res.gate_passes} gate_refusals=${res.gate_refusals} waits=${res.waits} warps=${res.warps} rooms=${res.rooms} frames=${res.frames} boot=[${(res.transitions ?? []).slice(0, 4).join(" -> ")}]`);
         for (const d of res.divergences.slice(0, 3)) console.log('   ', JSON.stringify(d));
     });
 }

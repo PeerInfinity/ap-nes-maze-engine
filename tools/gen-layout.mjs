@@ -11,7 +11,7 @@ const hex = (v, w = 4) => `0x${n(v).toString(16).toUpperCase().padStart(w, '0')}
 const up = (s) => s.toUpperCase();
 
 const PRG_RAM = 0x6000;
-if (L.mailbox.space !== 1 || L.harness_inventory.space !== 1 || L.debug_mirror.space !== 1) {
+if (L.mailbox.space !== 1 || L.debug_mirror.space !== 1) {
     throw new Error('gen-layout: v0.1 places everything in cartridge PRG-RAM (space 1)');
 }
 const h = [];
@@ -27,12 +27,13 @@ h.push(`#define DATA_SLOT_BANK ${L.data_slot.prg_bank_8k}`);
 h.push(`#define MAILBOX_ADDR ${hex(PRG_RAM + n(L.mailbox.offset))}`);
 h.push(`#define MAILBOX_MAX ${hex(L.mailbox.max_size)}`);
 for (const [k, v] of Object.entries(L.mailbox.fixed)) h.push(`#define MB_${up(k)} ${hex(v, 2)}`);
-h.push(`#define HINV_ADDR ${hex(PRG_RAM + n(L.harness_inventory.offset))}`);
-h.push(`#define HINV_ENABLE_MAGIC ${hex(L.harness_inventory.enable_magic, 2)}`);
 h.push(`#define DBG_ADDR ${hex(PRG_RAM + n(L.debug_mirror.offset))}`);
-for (const [k, v] of Object.entries(L.debug_mirror.fields)) h.push(`#define DBG_${up(k)} ${hex(v, 2)}`);
+h.push(`#define DBG_SIZE ${hex(L.debug_mirror.size)}`);
+for (const [k, v] of Object.entries(L.debug_mirror.fields)) h.push(`#define DBG_${up(k)} ${hex(v, 3)}`);
 for (const [k, v] of Object.entries(L.engine_errors)) h.push(`#define ERR_${k} ${v}`);
 for (const [k, v] of Object.entries(L.rom_states)) h.push(`#define RS_${k} ${v}`);
+for (const [k, v] of Object.entries(L.commands)) h.push(`#define CMD_${k} ${v}`);
+for (const [k, v] of Object.entries(L.events)) h.push(`#define EV_${k} ${v}`);
 for (const [k, v] of Object.entries(L.inputs)) if (typeof v === 'number') h.push(`#define IN_${k} ${v}`);
 h.push('#endif');
 

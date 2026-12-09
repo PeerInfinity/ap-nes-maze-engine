@@ -1,13 +1,13 @@
 {
   "comment": "THE single definition of where things live in the engine image and in RAM. tools/gen-layout.mjs turns it into build/layout.h (C) and build/layout.ld (linker); tools/emit-layout.mjs copies it into build/engine.layout.json with the measured build facts. Offsets are hex strings so the file reads like the spec.",
   "engine": "ap-nes-maze-engine",
-  "engine_version": "0.1.0",
+  "engine_version": "0.2.0",
   "spec": "1.0",
   "data_format_version": 1,
-  "features": ["walls", "moves", "rule_gates"],
-  "features_stubbed": ["items_locations", "exits", "item_ring", "exit_pending", "park", "stay", "vanilla_fallback", "hud", "art"],
+  "features": ["walls", "moves", "rule_gates", "items_locations", "exits", "item_ring", "exit_pending", "park", "stay", "vanilla_fallback", "goal"],
+  "features_stubbed": ["facing", "persist", "hud", "art"],
   "board": { "mapper": 4, "name": "MMC3", "prg_rom_kb": 32, "chr_rom_kb": 8, "prg_ram_kb": 8 },
-  "capabilities": { "ROM_RULES": true, "HOST_GATES": true, "VANILLA_FALLBACK": false, "REALTIME": false, "BATTERY_MAILBOX": false },
+  "capabilities": { "ROM_RULES": true, "HOST_GATES": true, "VANILLA_FALLBACK": true, "REALTIME": false, "BATTERY_MAILBOX": false },
   "ring_slots": 16,
   "tick_hz": 60,
   "boot_wait_frames": 60,
@@ -26,22 +26,23 @@
       "player_x": "0x25", "player_y": "0x26", "player_sub": "0x27", "facing": "0x28"
     }
   },
-  "harness_inventory": {
-    "comment": "S2 STAND-IN for the item ring (spec 6.3, stubbed). Host-side inventory the engine reads ONCE, at attach (host_ack == boot_nonce): if byte 0 == enable_magic, counts[id] = byte id for id 1..item_count. Written by the host in the restore window, like loc_known. Outside the mailbox.",
-    "space": 1, "offset": "0x1C00", "size": "0x0100", "enable_magic": "0x5A"
-  },
   "debug_mirror": {
-    "comment": "Harness-only. A seqlock: seq is odd while the engine writes, even when stable. Written at the end of every main-loop frame (so after every step, ARRIVE and attach). gate_bits: bit (id-1) = gate_open(id) for every gate id on the CURRENT room's overlay, 0 for every other id. inventory: counts[id] at inventory+id.",
-    "space": 1, "offset": "0x1E00", "size": "0x0140",
+    "comment": "Harness-only. A seqlock: seq is odd while the engine writes, even when stable. Written at the end of every main-loop frame (so after every step, command, ring item and attach). gate_bits: bit (id-1) = gate_open(id) for every gate id on the CURRENT room's overlay, 0 for every other id. inventory: counts[id] at inventory+id. From 0x140 (0.2.0): goal, items_processed, the cell the last accepted step left (STAY's target), the pending exit, the last command and whether it was carried out, the command count, loc_checked bits the ROM set, vanilla grants, ring items with an unknown id, and whether this boot is VANILLA.",
+    "space": 1, "offset": "0x1E00", "size": "0x0160",
     "fields": {
       "seq": "0x00", "rom_state": "0x01", "room": "0x02", "x": "0x04", "y": "0x05", "step": "0x06",
       "last_input": "0x0A", "last_refused": "0x0B", "inputs": "0x0C", "refusals": "0x0E",
       "last_loc": "0x10", "last_exit": "0x12", "last_exit_entrance": "0x14", "gate_mode": "0x16",
       "engine_error": "0x17", "gate_count": "0x18", "item_count": "0x1A", "room_gate_n": "0x1C",
-      "gate_bits": "0x20", "gate_bits_size": "0x20", "inventory": "0x40", "inventory_size": "0x100"
+      "gate_bits": "0x20", "gate_bits_size": "0x20", "inventory": "0x40", "inventory_size": "0x100",
+      "goal": "0x140", "items_processed": "0x142", "from_x": "0x144", "from_y": "0x145", "pending_exit": "0x146",
+      "last_cmd": "0x148", "last_cmd_done": "0x149", "cmds": "0x14A", "loc_new": "0x14C", "vanilla_grants": "0x14E",
+      "ring_unknown": "0x150", "vanilla": "0x152"
     }
   },
   "engine_errors": { "NONE": 0, "NO_DATA": 1, "BAD_FORMAT_VERSION": 2, "TOO_MANY_ITEMS": 3, "TOO_MANY_GATES": 4, "BAD_OPCODE": 5, "STACK": 6, "MAILBOX_TOO_BIG": 7 },
   "rom_states": { "BOOTING": 0, "BOOT_WAIT": 1, "AWAIT_ARRIVAL": 2, "PLAYING": 3, "EXIT_PENDING": 4, "PARKED": 5, "MENU": 6, "VANILLA": 7 },
+  "commands": { "ARRIVE": 1, "PARK": 2, "STAY": 3 },
+  "events": { "EXIT_TAKEN": 1 },
   "inputs": { "N": 0, "E": 1, "S": 2, "W": 3, "WAIT": 4, "buttons": { "N": "UP", "E": "RIGHT", "S": "DOWN", "W": "LEFT", "WAIT": "A" } }
 }
