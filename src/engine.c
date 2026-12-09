@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.2 (S3b): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.3 (S3c): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -7,25 +7,29 @@
  * The functions below are TRANSCRIBED from them; every place the C has to differ is
  * marked "DIFFERS:" and listed in the as-builts (S2, S3b).
  *
- * The world data is APMZ v1 (packWorld.js) in the data slot (PRG bank 0, $8000).
+ * The world data is APMZ v2 (packWorld.js) in the data slot (PRG bank 0, $8000). v2 carries
+ * the art (nesRom/chr.js): the palettes, the CHR tiles (copied to CHR-RAM at boot), the
+ * metatile table and the looks of the fixed cells, gates, items and locations.
  * The mailbox protocol is spec v1.0: section 6.1 (boot, restore window), 6.2 (exits:
  * EXIT_TAKEN, EXIT_PENDING, ARRIVE / PARK / STAY), 6.3 (the item ring), 6.4 (location
  * checks), 8 (the vanilla fallback) and 4's goal flag. Every address comes from
  * layout.json via build/layout.h.
  *
- * STUBBED in v0.2 (layout.json "features_stubbed"): facing (always 0), persist (no
- * persist bits in v1 data), the HUD and art (one flat placeholder tile per cell kind).
+ * STUBBED in v0.3 (layout.json "features_stubbed"): facing (always 0), persist (no
+ * persist bits in the data) and the HUD.
  */
 #include <stdint.h>
 #include <neslib.h>
 #include "layout.h"
 
-/* ---- the APMZ v1 data (dataFormat.js / packWorld.js) ---- */
+/* ---- the APMZ v2 data (dataFormat.js / packWorld.js) ---- */
 extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld) */
 #define D data_slot
 
-#define APMZ_HEADER_BYTES 32
+#define APMZ_HEADER_BYTES 64
 #define ROOM_ENTRY_BYTES 8
+#define METATILE_ENTRY_BYTES 5
+#define CHR_TILE_BYTES 16
 #define OVERLAY_ENTRY_BYTES 6
 #define ENTRANCE_ENTRY_BYTES 4
 #define KIND_GATE 1
@@ -54,6 +58,10 @@ static uint16_t rd16(uint16_t off) { return (uint16_t)D[off] | ((uint16_t)D[off 
 static uint16_t room_count, item_count, location_count, entrance_count, gate_count;
 static uint16_t start_entrance, goal_item;
 static uint16_t off_rooms, off_entrances, off_gates, off_bytecode;
+/* the art (v2 header 0x20..0x31) */
+/* (0x28 off_item_looks is the HUD's, S3d: not read in 0.3.0) */
+static uint16_t off_palettes, off_metatiles, off_chr, chr_tiles, off_loc_looks;
+static uint8_t look_count, look_floor, look_wall, look_exit, look_entrance, look_player;
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
@@ -274,41 +282,69 @@ static void mirror_update(void) {
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
-/* ---- display: one flat tile per cell kind (placeholder, no art decisions) ---- */
-#define TILE_FLOOR 0
-#define TILE_WALL 1
-#define TILE_GATE 2
+/* ---- display: the data's looks (chr.js). A cell is one 16x16 metatile; the room's top-left
+ * cell sits at tile (ROOM_OX, ROOM_OY), so every cell is exactly one attribute quadrant. ---- */
 #define ROOM_OX 2
 #define ROOM_OY 2
-static const uint8_t PAL_BG[16] = {0x0F, 0x00, 0x16, 0x30, 0x0F, 0x00, 0x16, 0x30, 0x0F, 0x00, 0x16, 0x30, 0x0F, 0x00, 0x16, 0x30};
-static const uint8_t PAL_SPR[16] = {0x0F, 0x2A, 0x2A, 0x2A, 0x0F, 0x2A, 0x2A, 0x2A, 0x0F, 0x2A, 0x2A, 0x2A, 0x0F, 0x2A, 0x2A, 0x2A};
+#define TILE_BLANK 0 /* chr.js: tile 0 is always blank (colour 0 = the backdrop) */
+static const uint8_t PAL_BOOT[16] = {0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F};
 static const uint8_t PAL_ERR[16] = {0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06};
 
-static uint8_t cell_tile(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
-    if ((D[rd16(re + 4) + (cell >> 3)] >> (cell & 7)) & 1) return TILE_WALL;
+static uint16_t metatile(uint8_t look) { return off_metatiles + (uint16_t)(look - 1) * METATILE_ENTRY_BYTES; }
+
+/* The look a cell shows, in the maze painter's order (mazeRoomRender drawWorld): a wall; else a
+ * gate with a look (a door is painted over an exit); else an exit; else the room's entrance cell
+ * (its border is not drawn on an exit); else floor. A plain logic gate has look 0 and shows what
+ * is under it. Locations are sprites (draw_sprites). */
+static uint8_t cell_look(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
+    if ((D[rd16(re + 4) + (cell >> 3)] >> (cell & 7)) & 1) return look_wall;
+    uint8_t exit = 0;
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-        if (D[o] == cell && D[o + 1] == KIND_GATE) return TILE_GATE;
+        if (D[o] != cell) continue;
+        if (D[o + 1] == KIND_GATE && D[o + 4] != 0) return D[o + 4];
+        if (D[o + 1] == KIND_EXIT) exit = 1;
     }
-    return TILE_FLOOR;
+    if (exit) return look_exit;
+    const uint8_t width = D[re];
+    if (cell == (uint8_t)(D[re + 3] * width + D[re + 2])) return look_entrance;
+    return look_floor;
 }
 
 static uint8_t prev_pad; /* the pad at the last poll: an input is a new press (an edge) */
+static uint8_t attr_buf[64];
+static uint8_t row_looks[16];
 
 static void draw_room(void) {
     ppu_off();
     vram_adr(NAMETABLE_A);
-    vram_fill(TILE_FLOOR, 1024);
+    vram_fill(TILE_BLANK, 960);
+    for (uint8_t i = 0; i < 64; i++) attr_buf[i] = 0;
     const uint16_t re = room_entry(s_room);
     const uint8_t width = D[re], height = D[re + 1];
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
-    for (uint8_t ty = 0; ty < (uint8_t)(height * 2) && ty + ROOM_OY < 30; ty++) {
-        vram_adr(NTADR_A(ROOM_OX, ROOM_OY + ty));
-        for (uint8_t tx = 0; tx < (uint8_t)(width * 2) && tx + ROOM_OX < 32; tx++) {
-            vram_put(cell_tile(re, ov, n, (uint8_t)((ty >> 1) * width + (tx >> 1))));
+    for (uint8_t cy = 0; cy < height && ROOM_OY + cy * 2 + 1 < 30; cy++) {
+        uint8_t w = 0;
+        for (uint8_t cx = 0; cx < width && ROOM_OX + cx * 2 + 1 < 32; cx++) {
+            const uint8_t look = cell_look(re, ov, n, (uint8_t)(cy * width + cx));
+            row_looks[cx] = look;
+            w = cx + 1;
+            const uint8_t tx = ROOM_OX + cx * 2, ty = ROOM_OY + cy * 2;
+            const uint8_t shift = (uint8_t)(((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2);
+            attr_buf[(ty >> 2) * 8 + (tx >> 2)] |= (uint8_t)((D[metatile(look) + 4] & 3) << shift);
+        }
+        for (uint8_t half = 0; half < 2; half++) {
+            vram_adr(NTADR_A(ROOM_OX, ROOM_OY + cy * 2 + half));
+            for (uint8_t cx = 0; cx < w; cx++) {
+                const uint16_t m = metatile(row_looks[cx]) + half * 2;
+                vram_put(D[m]);
+                vram_put(D[m + 1]);
+            }
         }
     }
+    vram_adr(NAMETABLE_A + 960);
+    vram_write(attr_buf, 64);
     ppu_on_all();
     /* ppu_off / ppu_on_all each wait for a frame, so the pad was not polled while the room
      * was drawn: read it now, or a release in those frames is missed and the next press of
@@ -317,15 +353,44 @@ static void draw_room(void) {
     prev_pad = pad_poll(0);
 }
 
-static void draw_player(void) {
+/* One 16x16 look as four hardware sprites, TL TR BL BR. */
+static void put_sprite_look(uint8_t px, uint8_t py, uint8_t look) {
+    const uint16_t m = metatile(look);
+    const uint8_t attr = D[m + 4] & 3;
+    oam_spr(px, py, D[m], attr);
+    oam_spr(px + 8, py, D[m + 1], attr);
+    oam_spr(px, py + 8, D[m + 2], attr);
+    oam_spr(px + 8, py + 8, D[m + 3], attr);
+}
+
+static uint8_t loc_done(uint16_t loc) {
+    const uint16_t i = loc - 1;
+    const uint8_t m = (uint8_t)(1 << (i & 7));
+    return ((MB[mb_off_loc_checked + (i >> 3)] | MB[mb_off_loc_known + (i >> 3)]) & m) != 0;
+}
+
+/* The player first (lowest OAM index: drawn over everything), then each location of the room
+ * whose check is not done (loc_checked | loc_known), as its look. chr.js refuses a world whose
+ * room needs more than 8 sprites on a line or 64 in all. */
+static void draw_sprites(void) {
     oam_clear();
     if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
-    const uint8_t px = (uint8_t)((ROOM_OX + s_x * 2) * 8);
-    const uint8_t py = (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1);
-    oam_spr(px, py, TILE_WALL, 0);
-    oam_spr(px + 8, py, TILE_WALL, 0);
-    oam_spr(px, py + 8, TILE_WALL, 0);
-    oam_spr(px + 8, py + 8, TILE_WALL, 0);
+    put_sprite_look((uint8_t)((ROOM_OX + s_x * 2) * 8), (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1), look_player);
+    const uint16_t re = room_entry(s_room);
+    const uint8_t width = D[re];
+    const uint16_t ov = rd16(re + 6);
+    const uint8_t n = D[ov];
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o + 1] != KIND_LOCATION) continue;
+        const uint16_t loc = rd16(o + 2);
+        if (loc == 0 || loc > location_count || loc_done(loc)) continue;
+        const uint8_t look = D[off_loc_looks + loc - 1];
+        if (look == 0) continue;
+        const uint8_t cell = D[o];
+        const uint8_t x = cell % width, y = cell / width;
+        put_sprite_look((uint8_t)((ROOM_OX + x * 2) * 8), (uint8_t)((ROOM_OY + y * 2) * 8 - 1), look);
+    }
 }
 
 /* ---- packedStepper.js engine loop, transcribed ---- */
@@ -486,7 +551,24 @@ static uint8_t data_ok(void) {
     off_entrances = rd16(0x1A);
     off_gates = rd16(0x1C);
     off_bytecode = rd16(0x1E);
+    off_palettes = rd16(0x20);
+    off_metatiles = rd16(0x22);
+    off_chr = rd16(0x24);
+    chr_tiles = rd16(0x26);
+    off_loc_looks = rd16(0x2A);
+    look_count = D[0x2C];
+    look_floor = D[0x2D];
+    look_wall = D[0x2E];
+    look_exit = D[0x2F];
+    look_entrance = D[0x30];
+    look_player = D[0x31];
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
+    /* the art: 1..256 tiles; every fixed look a real id (gate/location looks are checked where
+     * they are drawn: an id outside 1..look_count is never in packWorld's output) */
+    if (chr_tiles == 0 || chr_tiles > 256 || look_count == 0) { fail(ERR_BAD_ART); return 0; }
+    if (look_floor == 0 || look_floor > look_count || look_wall == 0 || look_wall > look_count ||
+        look_exit == 0 || look_exit > look_count || look_entrance == 0 || look_entrance > look_count ||
+        look_player == 0 || look_player > look_count) { fail(ERR_BAD_ART); return 0; }
     /* DIFFERS: ids are u16 in the data; v0.x holds counts in a 256-byte array and the
      * mirror's gate bits in 32 bytes, so it refuses worlds over 255 items / 256 gates. */
     if (item_count > 255) { fail(ERR_TOO_MANY_ITEMS); return 0; }
@@ -539,20 +621,29 @@ int main(void) {
     MB[MB_MB_LAYOUT] = SPEC_MAJOR;
 
     ppu_off();
-    pal_bg(PAL_BG);
-    pal_spr(PAL_SPR);
+    pal_bg(PAL_BOOT);
+    pal_spr(PAL_BOOT);
     bank_bg(0);
     bank_spr(0);
     vram_adr(NAMETABLE_A);
-    vram_fill(TILE_FLOOR, 1024);
-    ppu_on_all();
+    vram_fill(TILE_BLANK, 1024);
 
     rom_state = RS_BOOTING;
     if (!data_ok()) {
-        /* the error screen: a flat red backdrop; rom_state stays BOOTING */
+        /* the error screen: every palette entry red, so the screen is red whatever CHR-RAM holds;
+         * rom_state stays BOOTING */
         pal_bg(PAL_ERR);
+        pal_spr(PAL_ERR);
+        ppu_on_all();
         for (;;) { frame_tick(); mirror_update(); }
     }
+    /* the art: the data's CHR tiles into CHR-RAM (pattern table 0, shared by the background
+     * and the sprites), then its 32 palette bytes */
+    vram_adr(0x0000);
+    vram_write(D + off_chr, chr_tiles * CHR_TILE_BYTES);
+    pal_bg(D + off_palettes);
+    pal_spr(D + off_palettes + 16);
+    ppu_on_all();
     set_state(RS_BOOT_WAIT);
     mirror_update();
 
@@ -583,7 +674,7 @@ int main(void) {
         if (rom_state == RS_PLAYING) apply_ring();
         if (rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0)) handle_input();
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
-        draw_player();
+        draw_sprites();
         mirror_update();
     }
 }

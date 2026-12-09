@@ -10,11 +10,8 @@ all: $(B)/engine.nes $(B)/engine.layout.json
 $(B)/layout.h $(B)/layout.ld: layout.json tools/gen-layout.mjs
 	node tools/gen-layout.mjs $(B)
 
-$(B)/chr.c: tools/gen-chr.mjs
-	node tools/gen-chr.mjs $@
-
-$(B)/engine.nes: src/engine.c $(B)/chr.c $(B)/layout.h $(B)/layout.ld link/engine.ld
-	$(CC) $(CFLAGS) -L$(B) -Tlink/engine.ld src/engine.c $(B)/chr.c -lneslib -o $@
+$(B)/engine.nes: src/engine.c $(B)/layout.h $(B)/layout.ld link/engine.ld
+	$(CC) $(CFLAGS) -L$(B) -Tlink/engine.ld src/engine.c -lneslib -o $@
 
 $(B)/engine.layout.json: $(B)/engine.nes tools/emit-layout.mjs layout.json
 	node tools/emit-layout.mjs layout.json $(B)/engine.nes $(B)/engine.nes.elf $(NM) $@

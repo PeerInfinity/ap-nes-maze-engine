@@ -52,6 +52,7 @@ ld.push(`__data_slot_size = ${hex(dsz)};`);
 ld.push(`__header_slot_size = ${hex(hsz)};`);
 ld.push(`__prg_rom_size = ${L.board.prg_rom_kb};`);
 ld.push(`__chr_rom_size = ${L.board.chr_rom_kb};`);
+ld.push(`__chr_ram_size = ${L.board.chr_ram_kb ?? 0};`);
 ld.push(`__prg_ram_size = ${L.board.prg_ram_kb};`);
 
 fs.mkdirSync(out, { recursive: true });

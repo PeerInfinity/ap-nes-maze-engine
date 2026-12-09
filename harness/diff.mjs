@@ -66,6 +66,8 @@ const { stepPacked, gateOpen, arrive, IN_WAIT } = await mod('packedStepper.js');
 const { buildHeader, scanHeader, mailboxLayout, headerCounts, CAP_ROM_RULES, CAP_HOST_GATES, CAP_VANILLA_FALLBACK, CAP_REALTIME, CAP_BATTERY_MAILBOX } = await mod('apHeader.js');
 const { ruleItemCounts } = await mod('ruleBytecode.js');
 const { KIND_GATE } = await mod('dataFormat.js');
+// data format 2 (engine 0.3.0) carries the art: the world's art sources, read by the oracle's own loader
+const { nesArtSourcesSync } = await import(pathToFileURL(path.join(ORACLE, 'scripts/nesrom/nesArt.mjs')).href);
 
 const L = JSON.parse(fs.readFileSync(LAYOUT_PATH, 'utf8'));
 const n = (v) => (typeof v === 'string' ? parseInt(v, 16) : v);
@@ -94,7 +96,7 @@ if (VARIANT === 'compound') {
         },
     };
 } else if (VARIANT) { console.error(`diff: unknown --variant ${VARIANT}`); process.exit(2); }
-const packed = packWorld(rules);
+const packed = packWorld(rules, { art: nesArtSourcesSync(rules) });
 const t = unpackWorld(packed.bytes);
 const slotMax = n(L.data_slot.max_size);
 const report = { world: WORLD, variant: VARIANT, data_bytes: packed.bytes.length, data_slot_capacity: slotMax };

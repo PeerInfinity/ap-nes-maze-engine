@@ -2,16 +2,25 @@
 
 A generic, data-driven NES maze engine (C, [llvm-mos](https://llvm-mos.org), MMC3) for
 AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty holes; a
-converter elsewhere writes a world's packed bytes (APMZ v1) into the data slot and its
+converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.2 (S3b).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.3 (S3c).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
 entrance, grant each location's own item, follow the built-in exit table) and the goal flag
-(the data's goal item held). Facing, persist, the HUD and art are stubbed (`layout.json` →
-`features_stubbed`). v0.1 (S2) was the skeleton; its harness-inventory block is gone.
+(the data's goal item held).
+
+**v0.3 (S3c): the art.** There is no CHR-ROM: the board has 8 KiB of CHR-RAM, and at boot the
+engine copies the data's CHR tiles into it and loads the data's 32 palette bytes (APMZ v2,
+written by Archipelago-CC's `nesRom/chr.js`). Each cell is one 16×16 metatile (4 tile indices
+and a sub-palette per look), aligned so a cell is one attribute quadrant: wall, a gate's look
+(a door is drawn over an exit), exit, the room's entrance cell, else floor. The player and each
+unchecked location are 2×2 sprites. A data slot of another format version keeps the red error
+screen (`engine_error` BAD_FORMAT_VERSION); a v2 header with bad art fields gives BAD_ART.
+Facing, persist and the HUD are stubbed (`layout.json` → `features_stubbed`). v0.1 (S2) was
+the skeleton; v0.2 (S3b) added the AP features.
 
 ## Files
 
@@ -19,10 +28,9 @@ entrance, grant each location's own item, follow the built-in exit table) and th
 |---|---|
 | `layout.json` | The single definition of the image holes (data slot, header slot), the mailbox offsets, the command/event numbers and the debug mirror. |
 | `tools/gen-layout.mjs` | `layout.json` → `build/layout.h` (C) + `build/layout.ld` (linker). |
-| `tools/gen-chr.mjs` | Placeholder CHR: one flat tile per cell kind (floor, wall, gate; the player is a sprite). |
 | `tools/emit-layout.mjs` | `build/engine.layout.json` = `layout.json` + the measured build (file offsets, PRG use, SHA-256). Checks the holes are empty and where the layout says. |
 | `src/engine.c` | The engine. Its step, gate check, interpreter and main loop (ring, checks, exits, vanilla, goal) are transcribed from the executable spec (below); every difference is marked `DIFFERS:`. |
-| `link/engine.ld` | 32 KiB MMC3 PRG: bank 0 = data slot ($8000), bank 1 unused, $C000 = header slot, $C040–$FFFF = code. |
+| `link/engine.ld` | 32 KiB MMC3 PRG: bank 0 = data slot ($8000), bank 1 unused, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
 | `harness/diff.mjs` | The differential: jsnes runs the ROM, the oracle's `packedStepper.js` runs the same bytes; the debug mirror must equal it after every step. The inventory goes in through the item ring; exits raise EXIT_PENDING and are answered with ARRIVE. The fuller differential (sphere walks, random grants, PARK/STAY, vanilla) is Archipelago-CC's `scripts/nesrom/`. |
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |

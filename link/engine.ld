@@ -4,6 +4,7 @@
  *   PRG bank 2  $C000-$C03F  AP header slot (64 bytes, zero here; spec 2)
  *               $C040-$DFFF  } code + rodata (the fixed 16 KiB: never banked in PRG mode 0)
  *   PRG bank 3  $E000-$FFFF  }
+ * No CHR-ROM (0.3.0): 8 KiB of CHR-RAM, which the engine fills at boot from the data's CHR block.
  * FULL() pads every region, so the holes sit at fixed file offsets: file = 16 + prg_offset.
  * Based on the SDK's nes-mmc3 prg-rom-fixed.ld, with the single prg_rom region split. */
 INCLUDE layout.ld
@@ -34,5 +35,4 @@ OUTPUT_FORMAT {
   FULL(prg_bank1)
   FULL(header_slot_rom)
   FULL(prg_rom_fixed)
-  FULL(chr_rom)
 }

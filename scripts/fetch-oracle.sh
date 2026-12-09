@@ -9,16 +9,22 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 sha=$(tr -d '[:space:]' < "$here/oracle.pin")
 dest=${1:?usage: fetch-oracle.sh <dest> [--local <clone>]}
 mode=${2:-remote}
-# The closure of packWorld.js, packedStepper.js, apHeader.js and ruleBytecode.js
-# (54 files at the pin; no bare imports), by directory, plus the preset worlds.
-paths=(frontend/modules/nesRom frontend/modules/mazeRoom frontend/modules/procgenCore frontend/modules/procgenPipeline frontend/presets/procgen_maze)
+# The closure of packWorld.js, packedStepper.js, apHeader.js, ruleBytecode.js and (data format 2,
+# engine 0.3.0) scripts/nesrom/nesArt.mjs, the art sources: SeedlingFont.png, decoded by
+# extract-seedling-masks.mjs, and the maze's content stack (no bare imports), plus the preset worlds.
+paths=(frontend/modules/nesRom frontend/modules/mazeRoom frontend/modules/procgenCore frontend/modules/procgenPipeline
+  frontend/modules/artLibrary frontend/modules/contentPacks frontend/modules/packConcepts frontend/modules/packStructure
+  frontend/modules/textLibrary frontend/presets/procgen_maze frontend/packs/maze scripts/nesrom scripts/procgen/reference)
+files=(frontend/packs/seedling/art/sheets/SeedlingFont.png frontend/packs/packs.json
+  scripts/procgen/extract-seedling-masks.mjs scripts/procgen/seedlingSource.js scripts/procgen/argvHelp.js
+  scripts/procgen/argvScan.js scripts/procgen/maskComments.js)
 sub=frontend/modules/shared
 rm -rf "${dest:?}"
 mkdir -p "$dest/$sub"
 if [ "$mode" = "--local" ]; then
   src=${3:?--local needs the clone path}
   git -C "$src" cat-file -e "$sha^{commit}"
-  git -C "$src" archive "$sha" "${paths[@]}" | tar -x -C "$dest"
+  git -C "$src" archive "$sha" "${paths[@]}" "${files[@]}" | tar -x -C "$dest"
   subsha=$(git -C "$src" ls-tree "$sha" "$sub" | awk '{print $3}')
   git -C "$src/$sub" archive "$subsha" | tar -x -C "$dest/$sub"
 else
@@ -26,7 +32,7 @@ else
   git -C "$work" init -q outer
   git -C "$work/outer" remote add origin https://github.com/PeerInfinity/Archipelago-CC.git
   git -C "$work/outer" fetch -q --depth 1 --filter=blob:none origin "$sha"
-  git -C "$work/outer" sparse-checkout set --no-cone "${paths[@]/%//}"
+  git -C "$work/outer" sparse-checkout set --no-cone "${paths[@]/%//}" "${files[@]}"
   git -C "$work/outer" checkout -q FETCH_HEAD
   subsha=$(git -C "$work/outer" ls-tree "$sha" "$sub" | awk '{print $3}')
   subremote=$(git -C "$work/outer" show "$sha:.gitmodules" | git config -f - --get "submodule.$sub.url")
@@ -34,7 +40,7 @@ else
   git -C "$work/shared" remote add origin "$subremote"
   git -C "$work/shared" fetch -q --depth 1 origin "$subsha"
   git -C "$work/shared" archive "$subsha" | tar -x -C "$dest/$sub"
-  git -C "$work/outer" archive "$sha" "${paths[@]}" | tar -x -C "$dest"
+  git -C "$work/outer" archive "$sha" "${paths[@]}" "${files[@]}" | tar -x -C "$dest"
   rm -rf "${work:?}"
 fi
 echo "$sha" > "$dest/.oracle-sha"
