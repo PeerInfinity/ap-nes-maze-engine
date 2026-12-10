@@ -35,6 +35,7 @@ for (const [k, v] of Object.entries(L.rom_states)) h.push(`#define RS_${k} ${v}`
 for (const [k, v] of Object.entries(L.commands)) h.push(`#define CMD_${k} ${v}`);
 for (const [k, v] of Object.entries(L.events)) h.push(`#define EV_${k} ${v}`);
 for (const [k, v] of Object.entries(L.inputs)) if (typeof v === 'number') h.push(`#define IN_${k} ${v}`);
+for (const [k, v] of Object.entries(L.hud)) if (typeof v === 'number') h.push(`#define HUD_${up(k)} ${v}`);
 h.push('#endif');
 
 // The image: data slot = PRG bank 0 at $8000; bank 1 ($A000) unused; the fixed 16 KB

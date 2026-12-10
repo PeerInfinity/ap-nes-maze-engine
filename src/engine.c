@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.3 (S3c): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.4 (S3d): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -15,8 +15,12 @@
  * checks), 8 (the vanilla fallback) and 4's goal flag. Every address comes from
  * layout.json via build/layout.h.
  *
- * STUBBED in v0.3 (layout.json "features_stubbed"): facing (always 0), persist (no
- * persist bits in the data) and the HUD.
+ * v0.4 (S3d): a door whose gate is open is drawn as what is under it (redrawn in place, through
+ * the vblank update buffer, the frame its gate opens or closes), and the HUD (the held items'
+ * looks in a strip of sprites below the room; layout.json "hud").
+ *
+ * STUBBED in v0.4 (layout.json "features_stubbed"): facing (always 0) and persist (no
+ * persist bits in the data).
  */
 #include <stdint.h>
 #include <neslib.h>
@@ -59,8 +63,7 @@ static uint16_t room_count, item_count, location_count, entrance_count, gate_cou
 static uint16_t start_entrance, goal_item;
 static uint16_t off_rooms, off_entrances, off_gates, off_bytecode;
 /* the art (v2 header 0x20..0x31) */
-/* (0x28 off_item_looks is the HUD's, S3d: not read in 0.3.0) */
-static uint16_t off_palettes, off_metatiles, off_chr, chr_tiles, off_loc_looks;
+static uint16_t off_palettes, off_metatiles, off_chr, chr_tiles, off_item_looks, off_loc_looks;
 static uint8_t look_count, look_floor, look_wall, look_exit, look_entrance, look_player;
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
@@ -87,6 +90,7 @@ static uint16_t last_loc, last_exit, last_exit_entrance;
 static uint16_t last_loc_item; /* stepPacked's locItem: the location's vanilla item (overlay arg2) */
 static uint8_t last_cmd, last_cmd_done;
 static uint16_t n_cmds, n_loc_new, n_vanilla_grants, n_ring_unknown;
+static uint8_t hud_slots; /* layout.json "hud": computed at boot (hud_init) */
 
 static void fail(uint8_t err) {
     if (!engine_error) engine_error = err;
@@ -229,6 +233,44 @@ static void set_state(uint8_t st) {
     MB[MB_ROM_STATE] = st;
 }
 
+/* The current room's gates (S3d): room_gate_open[i] = gate_open of overlay entry i if it is a gate,
+ * else 0, shared by the door redraw and the mirror. Re-evaluated only when an answer can have
+ * changed: an item granted (gates_dirty), another room, another gate_mode, or (HOST_GATES) other
+ * gate bits in the mailbox. Evaluating every gate every frame, twice, overran the frame in
+ * procgen_topdown/AP_1's 11-location room and a one-frame press was missed (measured, S3d). */
+static uint8_t room_gate_open[256];
+static uint8_t room_gates_n; /* gate entries on the current room's overlay */
+static uint8_t gates_dirty = 1;
+static uint16_t gates_room;
+static uint8_t gates_mode;
+static uint8_t gates_host[32]; /* the HOST_GATES bits the answers were computed from */
+static void eval_room_gates(void) {
+    if (s_room == 0 || engine_error) { room_gates_n = 0; gates_dirty = 1; return; }
+    uint8_t dirty = gates_dirty || gates_room != s_room || gates_mode != gate_mode;
+    if (gate_mode == GATE_MODE_HOST_GATES) {
+        const uint8_t nb = (uint8_t)bit_bytes(gate_count); /* gate_count <= 256: at most 32 */
+        for (uint8_t i = 0; i < nb; i++) {
+            const uint8_t b = MB[mb_off_gates + i];
+            if (b != gates_host[i]) { gates_host[i] = b; dirty = 1; }
+        }
+    }
+    if (!dirty) return;
+    gates_dirty = 0;
+    gates_room = s_room;
+    gates_mode = gate_mode;
+    room_gates_n = 0;
+    const uint16_t ov = rd16(room_entry(s_room) + 6);
+    const uint8_t n = D[ov];
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        room_gate_open[i] = 0;
+        if (D[o + 1] != KIND_GATE) continue;
+        room_gates_n += 1;
+        const uint16_t id = rd16(o + 2);
+        if (id >= 1 && id <= gate_count) room_gate_open[i] = gate_open(id);
+    }
+}
+
 /* ---- the debug mirror: a seqlock, written at the end of every frame ---- */
 static void mirror_update(void) {
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* odd: writing */
@@ -249,23 +291,19 @@ static void mirror_update(void) {
     dbg_put16(DBG_GATE_COUNT, gate_count);
     dbg_put16(DBG_ITEM_COUNT, item_count);
     for (uint8_t i = 0; i < DBG_GATE_BITS_SIZE; i++) DBG[DBG_GATE_BITS + i] = 0;
-    uint8_t room_gates = 0;
-    if (s_room != 0 && !engine_error) {
+    if (room_gates_n) {
         const uint16_t ov = rd16(room_entry(s_room) + 6);
         const uint8_t n = D[ov];
         for (uint8_t i = 0; i < n; i++) {
-            const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-            if (D[o + 1] != KIND_GATE) continue;
-            const uint16_t id = rd16(o + 2);
-            room_gates += 1;
-            if (id >= 1 && id <= gate_count && gate_open(id)) {
-                const uint16_t b = id - 1;
-                DBG[DBG_GATE_BITS + (b >> 3)] |= (uint8_t)(1 << (b & 7));
-            }
+            if (!room_gate_open[i]) continue;
+            const uint16_t b = rd16(ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES + 2) - 1;
+            DBG[DBG_GATE_BITS + (b >> 3)] |= (uint8_t)(1 << (b & 7));
         }
     }
-    DBG[DBG_ROOM_GATE_N] = room_gates;
-    for (uint16_t i = 0; i < 256; i++) DBG[DBG_INVENTORY + i] = inv[i];
+    DBG[DBG_ROOM_GATE_N] = room_gates_n;
+    /* inv[] above item_count is never set (grant refuses those ids) and the mirror was zeroed at
+     * boot, so only 0..item_count is copied (the whole 256 every frame cost the frame, S3d) */
+    for (uint16_t i = 0; i <= item_count; i++) DBG[DBG_INVENTORY + i] = inv[i];
     DBG[DBG_ENGINE_ERROR] = engine_error;
     DBG[DBG_GOAL] = goal;
     dbg_put16(DBG_ITEMS_PROCESSED, items_processed);
@@ -279,6 +317,7 @@ static void mirror_update(void) {
     dbg_put16(DBG_VANILLA_GRANTS, n_vanilla_grants);
     dbg_put16(DBG_RING_UNKNOWN, n_ring_unknown);
     DBG[DBG_VANILLA] = vanilla;
+    DBG[DBG_HUD_SLOTS] = hud_slots;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -293,16 +332,19 @@ static const uint8_t PAL_ERR[16] = {0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x
 static uint16_t metatile(uint8_t look) { return off_metatiles + (uint16_t)(look - 1) * METATILE_ENTRY_BYTES; }
 
 /* The look a cell shows, in the maze painter's order (mazeRoomRender drawWorld): a wall; else a
- * gate with a look (a door is painted over an exit); else an exit; else the room's entrance cell
- * (its border is not drawn on an exit); else floor. A plain logic gate has look 0 and shows what
- * is under it. Locations are sprites (draw_sprites). */
+ * CLOSED gate with a look (a door is painted over an exit); else an exit; else the room's entrance
+ * cell (its border is not drawn on an exit); else floor. A plain logic gate has look 0 and shows
+ * what is under it. An OPEN gate (gate_open, as the step and the debug mirror answer it) shows what
+ * is under it too (S3d): mazeRoomRender paints a cleared library door as a faint dashed outline over
+ * the floor/exit and a cleared concept gate dimmed; neither has a look of its own in the data, so
+ * the NES reduces both to the cell beneath. Locations are sprites (draw_sprites). */
 static uint8_t cell_look(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
     if ((D[rd16(re + 4) + (cell >> 3)] >> (cell & 7)) & 1) return look_wall;
     uint8_t exit = 0;
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
         if (D[o] != cell) continue;
-        if (D[o + 1] == KIND_GATE && D[o + 4] != 0) return D[o + 4];
+        if (D[o + 1] == KIND_GATE && D[o + 4] != 0 && !gate_open(rd16(o + 2))) return D[o + 4];
         if (D[o + 1] == KIND_EXIT) exit = 1;
     }
     if (exit) return look_exit;
@@ -315,7 +357,28 @@ static uint8_t prev_pad; /* the pad at the last poll: an input is a new press (a
 static uint8_t attr_buf[64];
 static uint8_t row_looks[16];
 
+/* The door redraw (S3d). gate_drawn[i] = whether overlay entry i (a gate with a look) of the room on
+ * screen was drawn open. Each frame redraw_gates() compares it with gate_open and queues the changed
+ * cells into vram_upd, which neslib's NMI writes in the next vblank (set_vram_update: rendering
+ * stays on, no blank frame, no lost pad edge). VRAM_UPD_CELLS cells a frame at most; a cell
+ * that does not fit stays different and is queued the next frame. */
+#define VRAM_UPD_CELLS 4
+#define VRAM_UPD_CELL_BYTES 13 /* 2 rows: MSB|HORZ, LSB, 2, t, t (5 each); the attribute byte: MSB, LSB, a (3) */
+static uint8_t vram_upd[VRAM_UPD_CELLS * VRAM_UPD_CELL_BYTES + 1];
+static uint8_t gate_drawn[256];
+
+static void attr_of(uint8_t cx, uint8_t cy, uint8_t sub, uint8_t *index, uint8_t *mask, uint8_t *bits) {
+    const uint8_t tx = ROOM_OX + cx * 2, ty = ROOM_OY + cy * 2;
+    const uint8_t shift = (uint8_t)(((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2);
+    *index = (uint8_t)((ty >> 2) * 8 + (tx >> 2));
+    *mask = (uint8_t)(3 << shift);
+    *bits = (uint8_t)((sub & 3) << shift);
+}
+
+static void room_sprites_init(void);
+
 static void draw_room(void) {
+    vram_upd[0] = NT_UPD_EOF; /* nothing queued for the room being left */
     ppu_off();
     vram_adr(NAMETABLE_A);
     vram_fill(TILE_BLANK, 960);
@@ -330,9 +393,9 @@ static void draw_room(void) {
             const uint8_t look = cell_look(re, ov, n, (uint8_t)(cy * width + cx));
             row_looks[cx] = look;
             w = cx + 1;
-            const uint8_t tx = ROOM_OX + cx * 2, ty = ROOM_OY + cy * 2;
-            const uint8_t shift = (uint8_t)(((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2);
-            attr_buf[(ty >> 2) * 8 + (tx >> 2)] |= (uint8_t)((D[metatile(look) + 4] & 3) << shift);
+            uint8_t ai, am, ab;
+            attr_of(cx, cy, D[metatile(look) + 4], &ai, &am, &ab);
+            attr_buf[ai] |= ab;
         }
         for (uint8_t half = 0; half < 2; half++) {
             vram_adr(NTADR_A(ROOM_OX, ROOM_OY + cy * 2 + half));
@@ -345,12 +408,63 @@ static void draw_room(void) {
     }
     vram_adr(NAMETABLE_A + 960);
     vram_write(attr_buf, 64);
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? gate_open(rd16(o + 2)) : 0;
+    }
+    room_sprites_init();
     ppu_on_all();
     /* ppu_off / ppu_on_all each wait for a frame, so the pad was not polled while the room
      * was drawn: read it now, or a release in those frames is missed and the next press of
      * the same button is no edge (found by the S3b vanilla walk: an exit taken inside
      * handle_input). A press made while the room is drawn is not an input. */
     prev_pad = pad_poll(0);
+}
+
+/* Queue the cells whose gate opened or closed since they were drawn (see gate_drawn), from this
+ * frame's eval_room_gates. */
+static void redraw_gates(void) {
+    const uint16_t re = room_entry(s_room);
+    const uint8_t width = D[re], height = D[re + 1];
+    const uint16_t ov = rd16(re + 6);
+    const uint8_t n = D[ov];
+    uint8_t k = 0, cells = 0, first = NT_UPD_EOF;
+#define UPD(v) do { const uint8_t v_ = (uint8_t)(v); if (k == 0) first = v_; else vram_upd[k] = v_; k += 1; } while (0)
+    for (uint8_t i = 0; i < n && cells < VRAM_UPD_CELLS; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o + 1] != KIND_GATE || D[o + 4] == 0) continue;
+        const uint8_t open = room_gate_open[i];
+        if (open == gate_drawn[i]) continue;
+        gate_drawn[i] = open;
+        const uint8_t cell = D[o];
+        const uint8_t cx = cell % width, cy = cell / width;
+        if (cy >= height || ROOM_OY + cy * 2 + 1 >= 30 || ROOM_OX + cx * 2 + 1 >= 32) continue; /* as draw_room clips */
+        const uint8_t look = cell_look(re, ov, n, cell);
+        const uint16_t m = metatile(look);
+        for (uint8_t half = 0; half < 2; half++) {
+            const uint16_t a = NTADR_A(ROOM_OX + cx * 2, ROOM_OY + cy * 2 + half);
+            UPD((a >> 8) | NT_UPD_HORZ);
+            UPD(a);
+            UPD(2);
+            UPD(D[m + half * 2]);
+            UPD(D[m + half * 2 + 1]);
+        }
+        uint8_t ai, am, ab;
+        attr_of(cx, cy, D[m + 4], &ai, &am, &ab);
+        attr_buf[ai] = (uint8_t)((attr_buf[ai] & (uint8_t)~am) | ab);
+        const uint16_t aa = NAMETABLE_A + 960 + ai;
+        UPD(aa >> 8);
+        UPD(aa);
+        UPD(attr_buf[ai]);
+        cells += 1;
+    }
+#undef UPD
+    if (k == 0) return;
+    /* The NMI may come at any time. vram_upd[0] has been NT_UPD_EOF since the frame began (main
+     * loop), so the NMI writes nothing while the entries and their terminator go in; the first byte
+     * goes in last. Applied twice (an NMI before the next frame_tick) it writes the same bytes. */
+    vram_upd[k] = NT_UPD_EOF;
+    vram_upd[0] = first;
 }
 
 /* One 16x16 look as four hardware sprites, TL TR BL BR. */
@@ -363,34 +477,88 @@ static void put_sprite_look(uint8_t px, uint8_t py, uint8_t look) {
     oam_spr(px + 8, py + 8, D[m + 3], attr);
 }
 
+/* The room's location sprites, read from the overlay once per room (room_sprites_init, from
+ * draw_room) rather than every frame (S3d: the per-frame overlay walk cost the frame, measured).
+ * At most 15: chr.js refuses a room that needs more (checkSpriteBudget). */
+#define ROOM_LOC_MAX 15
+static uint8_t rl_n;
+static uint16_t rl_loc[ROOM_LOC_MAX];
+static uint8_t rl_x[ROOM_LOC_MAX], rl_y[ROOM_LOC_MAX], rl_look[ROOM_LOC_MAX];
+
+static void room_sprites_init(void) {
+    rl_n = 0;
+    const uint16_t re = room_entry(s_room);
+    const uint8_t width = D[re];
+    const uint16_t ov = rd16(re + 6);
+    const uint8_t n = D[ov];
+    for (uint8_t i = 0; i < n && rl_n < ROOM_LOC_MAX; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o + 1] != KIND_LOCATION) continue;
+        const uint16_t loc = rd16(o + 2);
+        if (loc == 0 || loc > location_count) continue;
+        const uint8_t look = D[off_loc_looks + loc - 1];
+        if (look == 0) continue;
+        const uint8_t cell = D[o];
+        rl_loc[rl_n] = loc;
+        rl_x[rl_n] = (uint8_t)((ROOM_OX + (cell % width) * 2) * 8);
+        rl_y[rl_n] = (uint8_t)((ROOM_OY + (cell / width) * 2) * 8 - 1);
+        rl_look[rl_n] = look;
+        rl_n += 1;
+    }
+}
+
 static uint8_t loc_done(uint16_t loc) {
     const uint16_t i = loc - 1;
     const uint8_t m = (uint8_t)(1 << (i & 7));
     return ((MB[mb_off_loc_checked + (i >> 3)] | MB[mb_off_loc_known + (i >> 3)]) & m) != 0;
 }
 
+/* The HUD (S3d, layout.json "hud"): one look per item id held (count >= 1), in item id order, no
+ * count; the first hud_slots of them, the rest not drawn. Below the room, so it shares no scanline
+ * with the room's sprites (chr.js refuses a room that reaches the strip). */
+static void draw_hud(void) {
+    uint8_t k = 0;
+    for (uint16_t id = 1; id <= item_count && k < hud_slots; id++) {
+        if (inv[id] == 0) continue;
+        const uint8_t look = D[off_item_looks + id - 1];
+        if (look == 0 || look > look_count) continue;
+        const uint8_t tx = (uint8_t)(HUD_TILE_X + (k % HUD_PER_ROW) * 2), ty = (uint8_t)(HUD_TILE_Y + (k / HUD_PER_ROW) * 2);
+        put_sprite_look((uint8_t)(tx * 8), (uint8_t)(ty * 8 - 1), look);
+        k += 1;
+    }
+}
+
+/* hud_slots = min(rows * per_row, 15 - the most location sprites in one room): the player's 4
+ * sprites, 4 per location look and 4 per hud look fit the 64 in every room. */
+static void hud_init(void) {
+    uint8_t most = 0;
+    for (uint16_t r = 1; r <= room_count; r++) {
+        const uint16_t ov = rd16(room_entry(r) + 6);
+        const uint8_t n = D[ov];
+        uint8_t c = 0;
+        for (uint8_t i = 0; i < n; i++) {
+            const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+            if (D[o + 1] != KIND_LOCATION) continue;
+            const uint16_t loc = rd16(o + 2);
+            if (loc != 0 && loc <= location_count && D[off_loc_looks + loc - 1] != 0) c += 1;
+        }
+        if (c > most) most = c;
+    }
+    const uint8_t room_left = most >= 15 ? 0 : (uint8_t)(15 - most);
+    hud_slots = room_left < HUD_ROWS * HUD_PER_ROW ? room_left : (uint8_t)(HUD_ROWS * HUD_PER_ROW);
+}
+
 /* The player first (lowest OAM index: drawn over everything), then each location of the room
- * whose check is not done (loc_checked | loc_known), as its look. chr.js refuses a world whose
- * room needs more than 8 sprites on a line or 64 in all. */
+ * whose check is not done (loc_checked | loc_known), as its look, then the HUD. chr.js refuses a
+ * world whose room needs more than 8 sprites on a line or 64 in all. */
 static void draw_sprites(void) {
     oam_clear();
     if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
     put_sprite_look((uint8_t)((ROOM_OX + s_x * 2) * 8), (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1), look_player);
-    const uint16_t re = room_entry(s_room);
-    const uint8_t width = D[re];
-    const uint16_t ov = rd16(re + 6);
-    const uint8_t n = D[ov];
-    for (uint8_t i = 0; i < n; i++) {
-        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-        if (D[o + 1] != KIND_LOCATION) continue;
-        const uint16_t loc = rd16(o + 2);
-        if (loc == 0 || loc > location_count || loc_done(loc)) continue;
-        const uint8_t look = D[off_loc_looks + loc - 1];
-        if (look == 0) continue;
-        const uint8_t cell = D[o];
-        const uint8_t x = cell % width, y = cell / width;
-        put_sprite_look((uint8_t)((ROOM_OX + x * 2) * 8), (uint8_t)((ROOM_OY + y * 2) * 8 - 1), look);
+    for (uint8_t i = 0; i < rl_n; i++) {
+        if (!loc_done(rl_loc[i])) put_sprite_look(rl_x[i], rl_y[i], rl_look[i]);
     }
+    draw_hud();
 }
 
 /* ---- packedStepper.js engine loop, transcribed ---- */
@@ -406,7 +574,7 @@ static void check_goal(void) {
 
 /* engineGrant: +1, saturating at COUNT_MAX; an id outside 1..item_count grants nothing. */
 static void grant(uint16_t item) {
-    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) inv[item] += 1;
+    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) { inv[item] += 1; gates_dirty = 1; }
     check_goal();
 }
 
@@ -555,6 +723,7 @@ static uint8_t data_ok(void) {
     off_metatiles = rd16(0x22);
     off_chr = rd16(0x24);
     chr_tiles = rd16(0x26);
+    off_item_looks = rd16(0x28);
     off_loc_looks = rd16(0x2A);
     look_count = D[0x2C];
     look_floor = D[0x2D];
@@ -635,7 +804,7 @@ int main(void) {
         pal_bg(PAL_ERR);
         pal_spr(PAL_ERR);
         ppu_on_all();
-        for (;;) { frame_tick(); mirror_update(); }
+        for (;;) { frame_tick(); eval_room_gates(); mirror_update(); }
     }
     /* the art: the data's CHR tiles into CHR-RAM (pattern table 0, shared by the background
      * and the sprites), then its 32 palette bytes */
@@ -643,8 +812,12 @@ int main(void) {
     vram_write(D + off_chr, chr_tiles * CHR_TILE_BYTES);
     pal_bg(D + off_palettes);
     pal_spr(D + off_palettes + 16);
+    hud_init();
+    vram_upd[0] = NT_UPD_EOF;
+    set_vram_update(vram_upd);
     ppu_on_all();
     set_state(RS_BOOT_WAIT);
+    eval_room_gates();
     mirror_update();
 
     /* spec 6.1.2: the restore window */
@@ -666,14 +839,18 @@ int main(void) {
         gate_mode = MB[MB_GATE_MODE];
         set_state(RS_AWAIT_ARRIVAL);
     }
+    eval_room_gates();
     mirror_update();
 
     for (;;) {
         frame_tick();
+        vram_upd[0] = NT_UPD_EOF; /* the NMI has written last frame's door cells */
         handle_command();
         if (rom_state == RS_PLAYING) apply_ring();
         if (rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0)) handle_input();
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
+        eval_room_gates(); /* the state after this frame's commands, ring and input */
+        if (rom_state == RS_PLAYING || rom_state == RS_EXIT_PENDING || (rom_state == RS_VANILLA && s_room != 0)) redraw_gates();
         draw_sprites();
         mirror_update();
     }

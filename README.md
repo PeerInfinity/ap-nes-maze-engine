@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.3 (S3c).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.4 (S3d).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -19,8 +19,20 @@ and a sub-palette per look), aligned so a cell is one attribute quadrant: wall, 
 (a door is drawn over an exit), exit, the room's entrance cell, else floor. The player and each
 unchecked location are 2×2 sprites. A data slot of another format version keeps the red error
 screen (`engine_error` BAD_FORMAT_VERSION); a v2 header with bad art fields gives BAD_ART.
-Facing, persist and the HUD are stubbed (`layout.json` → `features_stubbed`). v0.1 (S2) was
-the skeleton; v0.2 (S3b) added the AP features.
+
+**v0.4 (S3d): opened doors and the HUD.** A gate with a look is drawn only while it is closed;
+an open one shows the cell beneath it (exit, entrance or floor: the maze's cleared door has no
+look of its own). When a gate opens or closes (an item from the ring or a vanilla grant, other
+host gate bits, another gate mode) its cell is rewritten in the next vblank through neslib's
+update buffer, with rendering on (no blank frame); entering a room draws it as it is. The HUD
+(`layout.json` → `hud`) is a strip of sprites below the room: one look per item id held (the
+data's item looks), in item id order, no count, the first `slots` of them, where slots =
+min(rows × per_row, 15 − the most location sprites in one room), computed at boot (debug
+mirror `hud_slots`). The room's gate answers are cached between frames and its location
+sprites read once per room, so the frame fits (measured with an idle counter in a scratch
+build: procgen_topdown/AP_1's 11-location room went from ≈90 idle iterations at v0.3 to ≈175).
+Facing and persist are stubbed (`layout.json` → `features_stubbed`). v0.1 (S2) was the
+skeleton; v0.2 (S3b) added the AP features.
 
 ## Files
 
