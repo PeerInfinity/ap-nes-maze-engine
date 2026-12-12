@@ -223,10 +223,10 @@ function runOne(invIndex, inv, gateMode) {
             setMb(at, id & 0xFF); setMb(at + 1, id >> 8); setMb(at + 2, 0); setMb(at + 3, 0);
             sent += 1;
             setMb(MBF.items_sent, sent & 0xFF); setMb(MBF.items_sent + 1, sent >> 8);
-            if (sent % L.ring_slots === 0) until(() => mb16(MBF.items_processed) === sent, 10, 'ring drained');
+            if (sent % L.ring_slots === 0) until(() => mb16(MBF.items_processed) === sent, L.ring_slots + 10, 'ring drained'); // 0.5.0: one slot a frame
         }
     }
-    until(() => mb16(MBF.items_processed) === sent && stableMirror(), 10, `items_processed ${sent}`);
+    until(() => mb16(MBF.items_processed) === sent && stableMirror(), L.ring_slots + 10, `items_processed ${sent}`);
     frame();
 
     const expectGateBits = (room) => {

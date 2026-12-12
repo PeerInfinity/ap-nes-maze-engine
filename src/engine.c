@@ -360,9 +360,9 @@ static uint8_t row_looks[16];
 /* The door redraw (S3d). gate_drawn[i] = whether overlay entry i (a gate with a look) of the room on
  * screen was drawn open. Each frame redraw_gates() compares it with gate_open and queues the changed
  * cells into vram_upd, which neslib's NMI writes in the next vblank (set_vram_update: rendering
- * stays on, no blank frame, no lost pad edge). VRAM_UPD_CELLS cells a frame at most; a cell
+ * stays on, no blank frame, no lost pad edge). VRAM_UPD_CELLS cells a frame at most (1 since 0.5.0); a cell
  * that does not fit stays different and is queued the next frame. */
-#define VRAM_UPD_CELLS 4
+#define VRAM_UPD_CELLS 1 /* 0.5.0 (S4b): one cell a frame; 4 a frame overran topdown AP_1's busiest room when a burst opened several gates */
 #define VRAM_UPD_CELL_BYTES 13 /* 2 rows: MSB|HORZ, LSB, 2, t, t (5 each); the attribute byte: MSB, LSB, a (3) */
 static uint8_t vram_upd[VRAM_UPD_CELLS * VRAM_UPD_CELL_BYTES + 1];
 static uint8_t gate_drawn[256];
@@ -589,12 +589,17 @@ static uint8_t engine_arrive(uint16_t entrance_id) {
     return 1;
 }
 
-/* spec 6.3: apply every slot the host has sent, at a safe point (between steps, PLAYING only).
+/* spec 6.3: apply the slots the host has sent, at a safe point (between steps, PLAYING only).
  * engineApplyItem per slot. A ring id this ROM does not know (0, above item_count, the reserved
- * 0x8000+ shared ids) is processed and grants nothing. */
+ * 0x8000+ shared ids) is processed and grants nothing.
+ * DIFFERS: spec 6.3 drains the ring at the safe point; 0.5.0 applies AT MOST ONE slot a frame (each
+ * frame is a safe point), so a burst of N items takes N frames. Draining a reconnect's burst (up
+ * to ring_slots items) in one frame, with the gate re-evaluation and the door repaint it causes,
+ * overran the frame in procgen_topdown AP_1's busiest room and lost a 1-frame press (S4b,
+ * measured). items_processed still advances slot by slot, so the host side of 6.3 is unchanged. */
 static void apply_ring(void) {
     const uint16_t sent = mb_get16(MB_ITEMS_SENT);
-    while (items_processed != sent) {
+    if (items_processed != sent) {
         const uint16_t slot = mb_off_ring + (uint16_t)((items_processed & (RING_SLOTS - 1)) * 4);
         const uint16_t item = (uint16_t)MB[slot] | ((uint16_t)MB[slot + 1] << 8);
         if (item == 0 || item > item_count) n_ring_unknown += 1;

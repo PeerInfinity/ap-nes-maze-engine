@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.4 (S3d).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.5 (S4b).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -33,6 +33,15 @@ sprites read once per room, so the frame fits (measured with an idle counter in 
 build: procgen_topdown/AP_1's 11-location room went from ≈90 idle iterations at v0.3 to ≈175).
 Facing and persist are stubbed (`layout.json` → `features_stubbed`). v0.1 (S2) was the
 skeleton; v0.2 (S3b) added the AP features.
+
+**v0.5 (S4b): a burst of items no longer overruns the frame.** The ring is applied one slot a frame
+(each frame is the safe point of spec §6.3; marked `DIFFERS:` in `src/engine.c`), and an opened or
+closed gate's cell is repainted one a frame (`VRAM_UPD_CELLS` 1). With every item of a reconnect
+applied in one frame, procgen_topdown/AP_1's busiest room ran a main-loop iteration of ≈143 % of a
+frame, and a 1-frame press on that frame was lost (≈102 % already at v0.4). At v0.5 its worst
+iteration is ≈93 % with no press lost (a jsnes fetch hook: cycles from `ppu_wait_nmi`'s return to its
+next entry, room draws excluded). A burst of N items now takes N frames to apply; the host side of
+§6.3 is unchanged.
 
 ## Files
 
