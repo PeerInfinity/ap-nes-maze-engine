@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.4 (S3d): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.6 (S6): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -17,7 +17,9 @@
  *
  * v0.4 (S3d): a door whose gate is open is drawn as what is under it (redrawn in place, through
  * the vblank update buffer, the frame its gate opens or closes), and the HUD (the held items'
- * looks in a strip of sprites below the room; layout.json "hud").
+ * looks in a strip of sprites below the room; removed in v0.6, the pause menu replaces it).
+ *
+ * v0.6 (S6): the HUD strip is gone; Start opens a pause menu that shows every held item kind (layout.json "menu").
  *
  * STUBBED in v0.4 (layout.json "features_stubbed"): facing (always 0) and persist (no
  * persist bits in the data).
@@ -90,7 +92,10 @@ static uint16_t last_loc, last_exit, last_exit_entrance;
 static uint16_t last_loc_item; /* stepPacked's locItem: the location's vanilla item (overlay arg2) */
 static uint8_t last_cmd, last_cmd_done;
 static uint16_t n_cmds, n_loc_new, n_vanilla_grants, n_ring_unknown;
-static uint8_t hud_slots; /* layout.json "hud": computed at boot (hud_init) */
+/* The pause menu (0.6.0, S6; layout.json "menu"): a FLAG inside PLAYING / VANILLA-in-a-room, not a rom_state,
+ * so the protocol and the step are unchanged. menu_stale: the screen shows the menu (or nothing) but the menu is
+ * closed, so the room must be drawn again before play goes on. */
+static uint8_t menu_open, menu_stale, menu_dirty;
 
 static void fail(uint8_t err) {
     if (!engine_error) engine_error = err;
@@ -317,7 +322,7 @@ static void mirror_update(void) {
     dbg_put16(DBG_VANILLA_GRANTS, n_vanilla_grants);
     dbg_put16(DBG_RING_UNKNOWN, n_ring_unknown);
     DBG[DBG_VANILLA] = vanilla;
-    DBG[DBG_HUD_SLOTS] = hud_slots;
+    DBG[DBG_MENU_OPEN] = menu_open;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -367,8 +372,9 @@ static uint8_t row_looks[16];
 static uint8_t vram_upd[VRAM_UPD_CELLS * VRAM_UPD_CELL_BYTES + 1];
 static uint8_t gate_drawn[256];
 
-static void attr_of(uint8_t cx, uint8_t cy, uint8_t sub, uint8_t *index, uint8_t *mask, uint8_t *bits) {
-    const uint8_t tx = ROOM_OX + cx * 2, ty = ROOM_OY + cy * 2;
+/* the attribute byte (index), the quadrant's bits (mask) and the sub-palette's bits there, of the 16x16 block
+ * whose top-left tile is (tx, ty): tx and ty even, so the block is exactly one quadrant */
+static void attr_of(uint8_t tx, uint8_t ty, uint8_t sub, uint8_t *index, uint8_t *mask, uint8_t *bits) {
     const uint8_t shift = (uint8_t)(((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2);
     *index = (uint8_t)((ty >> 2) * 8 + (tx >> 2));
     *mask = (uint8_t)(3 << shift);
@@ -380,6 +386,8 @@ static void room_sprites_init(void);
 static void draw_room(void) {
     vram_upd[0] = NT_UPD_EOF; /* nothing queued for the room being left */
     ppu_off();
+    pal_bg(D + off_palettes); /* the room's (the pause menu shows the sprite palettes as bg); written at the next vblank */
+    menu_stale = 0;
     vram_adr(NAMETABLE_A);
     vram_fill(TILE_BLANK, 960);
     for (uint8_t i = 0; i < 64; i++) attr_buf[i] = 0;
@@ -394,7 +402,7 @@ static void draw_room(void) {
             row_looks[cx] = look;
             w = cx + 1;
             uint8_t ai, am, ab;
-            attr_of(cx, cy, D[metatile(look) + 4], &ai, &am, &ab);
+            attr_of((uint8_t)(ROOM_OX + cx * 2), (uint8_t)(ROOM_OY + cy * 2), D[metatile(look) + 4], &ai, &am, &ab);
             attr_buf[ai] |= ab;
         }
         for (uint8_t half = 0; half < 2; half++) {
@@ -421,16 +429,43 @@ static void draw_room(void) {
     prev_pad = pad_poll(0);
 }
 
-/* Queue the cells whose gate opened or closed since they were drawn (see gate_drawn), from this
- * frame's eval_room_gates. */
+/* Queue one 16x16 block for the next vblank (neslib's update buffer): its 2 x 2 tiles at (tx, ty) and its attribute
+ * quadrant. look 0 = blank (tile 0, sub-palette 0). VRAM_UPD_CELLS is 1: one block a frame, whoever asks. */
+static void queue_cell(uint8_t tx, uint8_t ty, uint8_t look) {
+    uint8_t k = 0, first = NT_UPD_EOF;
+#define UPD(v) do { const uint8_t v_ = (uint8_t)(v); if (k == 0) first = v_; else vram_upd[k] = v_; k += 1; } while (0)
+    const uint16_t m = look ? metatile(look) : 0;
+    for (uint8_t half = 0; half < 2; half++) {
+        const uint16_t a = NTADR_A(tx, ty + half);
+        UPD((a >> 8) | NT_UPD_HORZ);
+        UPD(a);
+        UPD(2);
+        UPD(look ? D[m + half * 2] : TILE_BLANK);
+        UPD(look ? D[m + half * 2 + 1] : TILE_BLANK);
+    }
+    uint8_t ai, am, ab;
+    attr_of(tx, ty, look ? D[m + 4] : 0, &ai, &am, &ab);
+    attr_buf[ai] = (uint8_t)((attr_buf[ai] & (uint8_t)~am) | ab);
+    const uint16_t aa = NAMETABLE_A + 960 + ai;
+    UPD(aa >> 8);
+    UPD(aa);
+    UPD(attr_buf[ai]);
+#undef UPD
+    /* The NMI may come at any time. vram_upd[0] has been NT_UPD_EOF since the frame began (main
+     * loop), so the NMI writes nothing while the entries and their terminator go in; the first byte
+     * goes in last. Applied twice (an NMI before the next frame_tick) it writes the same bytes. */
+    vram_upd[k] = NT_UPD_EOF;
+    vram_upd[0] = first;
+}
+
+/* Queue the cell whose gate opened or closed since it was drawn (see gate_drawn), from this frame's
+ * eval_room_gates: the first such cell (VRAM_UPD_CELLS = 1); the rest stay different and go the next frames. */
 static void redraw_gates(void) {
     const uint16_t re = room_entry(s_room);
     const uint8_t width = D[re], height = D[re + 1];
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
-    uint8_t k = 0, cells = 0, first = NT_UPD_EOF;
-#define UPD(v) do { const uint8_t v_ = (uint8_t)(v); if (k == 0) first = v_; else vram_upd[k] = v_; k += 1; } while (0)
-    for (uint8_t i = 0; i < n && cells < VRAM_UPD_CELLS; i++) {
+    for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
         if (D[o + 1] != KIND_GATE || D[o + 4] == 0) continue;
         const uint8_t open = room_gate_open[i];
@@ -439,32 +474,9 @@ static void redraw_gates(void) {
         const uint8_t cell = D[o];
         const uint8_t cx = cell % width, cy = cell / width;
         if (cy >= height || ROOM_OY + cy * 2 + 1 >= 30 || ROOM_OX + cx * 2 + 1 >= 32) continue; /* as draw_room clips */
-        const uint8_t look = cell_look(re, ov, n, cell);
-        const uint16_t m = metatile(look);
-        for (uint8_t half = 0; half < 2; half++) {
-            const uint16_t a = NTADR_A(ROOM_OX + cx * 2, ROOM_OY + cy * 2 + half);
-            UPD((a >> 8) | NT_UPD_HORZ);
-            UPD(a);
-            UPD(2);
-            UPD(D[m + half * 2]);
-            UPD(D[m + half * 2 + 1]);
-        }
-        uint8_t ai, am, ab;
-        attr_of(cx, cy, D[m + 4], &ai, &am, &ab);
-        attr_buf[ai] = (uint8_t)((attr_buf[ai] & (uint8_t)~am) | ab);
-        const uint16_t aa = NAMETABLE_A + 960 + ai;
-        UPD(aa >> 8);
-        UPD(aa);
-        UPD(attr_buf[ai]);
-        cells += 1;
+        queue_cell((uint8_t)(ROOM_OX + cx * 2), (uint8_t)(ROOM_OY + cy * 2), cell_look(re, ov, n, cell));
+        return;
     }
-#undef UPD
-    if (k == 0) return;
-    /* The NMI may come at any time. vram_upd[0] has been NT_UPD_EOF since the frame began (main
-     * loop), so the NMI writes nothing while the entries and their terminator go in; the first byte
-     * goes in last. Applied twice (an NMI before the next frame_tick) it writes the same bytes. */
-    vram_upd[k] = NT_UPD_EOF;
-    vram_upd[0] = first;
 }
 
 /* One 16x16 look as four hardware sprites, TL TR BL BR. */
@@ -513,52 +525,105 @@ static uint8_t loc_done(uint16_t loc) {
     return ((MB[mb_off_loc_checked + (i >> 3)] | MB[mb_off_loc_known + (i >> 3)]) & m) != 0;
 }
 
-/* The HUD (S3d, layout.json "hud"): one look per item id held (count >= 1), in item id order, no
- * count; the first hud_slots of them, the rest not drawn. Below the room, so it shares no scanline
- * with the room's sprites (chr.js refuses a room that reaches the strip). */
-static void draw_hud(void) {
+/* The pause menu (0.6.0, S6; layout.json "menu"). Start opens it (PLAYING, or VANILLA in a room) and closes it.
+ * The whole screen: one look per item id held (count >= 1), in item id order, no count; slot k at tile
+ * (MENU_TILE_X + (k % MENU_PER_ROW) * MENU_PITCH, MENU_TILE_Y + (k / MENU_PER_ROW) * MENU_PITCH), so every look
+ * is one attribute quadrant. An item's look is a SPRITE look (chr.js), so while the menu is open the background
+ * palettes are the data's sprite palettes (a sprite's colour 0 is see-through, a bg's colour 0 the backdrop: the
+ * same byte), and its metatile's tiles and sub-palette are drawn as background. chr.js refuses a world with more
+ * item looks than the menu's slots. While it is open the d-pad and A do nothing; the ring still applies, and a
+ * kind newly held appears (one slot a frame through the vblank buffer); ARRIVE / PARK close it first. */
+#define MENU_SLOTS (MENU_ROWS * MENU_PER_ROW)
+static uint8_t menu_drawn[MENU_SLOTS]; /* the look drawn in slot k, 0 = blank */
+static uint8_t menu_want[MENU_SLOTS];
+
+static void menu_tile(uint8_t k, uint8_t *tx, uint8_t *ty) {
+    *tx = (uint8_t)(MENU_TILE_X + (k % MENU_PER_ROW) * MENU_PITCH);
+    *ty = (uint8_t)(MENU_TILE_Y + (k / MENU_PER_ROW) * MENU_PITCH);
+}
+
+/* menu_want = the looks of the held kinds in item id order, then 0 */
+static void menu_wanted(void) {
     uint8_t k = 0;
-    for (uint16_t id = 1; id <= item_count && k < hud_slots; id++) {
+    for (uint16_t id = 1; id <= item_count && k < MENU_SLOTS; id++) {
         if (inv[id] == 0) continue;
         const uint8_t look = D[off_item_looks + id - 1];
         if (look == 0 || look > look_count) continue;
-        const uint8_t tx = (uint8_t)(HUD_TILE_X + (k % HUD_PER_ROW) * 2), ty = (uint8_t)(HUD_TILE_Y + (k / HUD_PER_ROW) * 2);
-        put_sprite_look((uint8_t)(tx * 8), (uint8_t)(ty * 8 - 1), look);
-        k += 1;
+        menu_want[k++] = look;
     }
+    while (k < MENU_SLOTS) menu_want[k++] = 0;
 }
 
-/* hud_slots = min(rows * per_row, 15 - the most location sprites in one room): the player's 4
- * sprites, 4 per location look and 4 per hud look fit the 64 in every room. */
-static void hud_init(void) {
-    uint8_t most = 0;
-    for (uint16_t r = 1; r <= room_count; r++) {
-        const uint16_t ov = rd16(room_entry(r) + 6);
-        const uint8_t n = D[ov];
-        uint8_t c = 0;
-        for (uint8_t i = 0; i < n; i++) {
-            const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-            if (D[o + 1] != KIND_LOCATION) continue;
-            const uint16_t loc = rd16(o + 2);
-            if (loc != 0 && loc <= location_count && D[off_loc_looks + loc - 1] != 0) c += 1;
+static void open_menu(void) {
+    menu_open = 1;
+    vram_upd[0] = NT_UPD_EOF; /* no door cell lands on the menu */
+    ppu_off();
+    vram_adr(NAMETABLE_A);
+    vram_fill(TILE_BLANK, 960);
+    for (uint8_t i = 0; i < 64; i++) attr_buf[i] = 0;
+    menu_wanted();
+    for (uint8_t k = 0; k < MENU_SLOTS; k++) {
+        const uint8_t look = menu_want[k];
+        menu_drawn[k] = look;
+        if (!look) continue;
+        uint8_t tx, ty;
+        menu_tile(k, &tx, &ty);
+        const uint16_t m = metatile(look);
+        for (uint8_t half = 0; half < 2; half++) {
+            vram_adr(NTADR_A(tx, ty + half));
+            vram_put(D[m + half * 2]);
+            vram_put(D[m + half * 2 + 1]);
         }
-        if (c > most) most = c;
+        uint8_t ai, am, ab;
+        attr_of(tx, ty, D[m + 4], &ai, &am, &ab);
+        attr_buf[ai] |= ab;
     }
-    const uint8_t room_left = most >= 15 ? 0 : (uint8_t)(15 - most);
-    hud_slots = room_left < HUD_ROWS * HUD_PER_ROW ? room_left : (uint8_t)(HUD_ROWS * HUD_PER_ROW);
+    vram_adr(NAMETABLE_A + 960);
+    vram_write(attr_buf, 64);
+    pal_bg(D + off_palettes + 16);
+    menu_dirty = 0;
+    menu_stale = 1;
+    ppu_on_all();
+    prev_pad = pad_poll(0); /* as draw_room: the frames with rendering off polled nothing */
+}
+
+/* A kind held since the menu was drawn: queue the first slot that differs (one a frame). */
+static void redraw_menu(void) {
+    if (!menu_dirty) return;
+    menu_wanted();
+    for (uint8_t k = 0; k < MENU_SLOTS; k++) {
+        if (menu_want[k] == menu_drawn[k]) continue;
+        menu_drawn[k] = menu_want[k];
+        uint8_t tx, ty;
+        menu_tile(k, &tx, &ty);
+        queue_cell(tx, ty, menu_want[k]);
+        return;
+    }
+    menu_dirty = 0;
+}
+
+/* While the menu is open: Start closes it (the room drawn again); every other button does nothing. */
+static void menu_input(void) {
+    const uint8_t pad = pad_poll(0);
+    const uint8_t pressed = pad & (uint8_t)~prev_pad;
+    prev_pad = pad;
+    if (pressed & PAD_START) {
+        menu_open = 0;
+        draw_room();
+    }
 }
 
 /* The player first (lowest OAM index: drawn over everything), then each location of the room
- * whose check is not done (loc_checked | loc_known), as its look, then the HUD. chr.js refuses a
+ * whose check is not done (loc_checked | loc_known), as its look; nothing while the pause menu is up. chr.js refuses a
  * world whose room needs more than 8 sprites on a line or 64 in all. */
 static void draw_sprites(void) {
     oam_clear();
+    if (menu_open || menu_stale) return;
     if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
     put_sprite_look((uint8_t)((ROOM_OX + s_x * 2) * 8), (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1), look_player);
     for (uint8_t i = 0; i < rl_n; i++) {
         if (!loc_done(rl_loc[i])) put_sprite_look(rl_x[i], rl_y[i], rl_look[i]);
     }
-    draw_hud();
 }
 
 /* ---- packedStepper.js engine loop, transcribed ---- */
@@ -574,7 +639,7 @@ static void check_goal(void) {
 
 /* engineGrant: +1, saturating at COUNT_MAX; an id outside 1..item_count grants nothing. */
 static void grant(uint16_t item) {
-    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) { inv[item] += 1; gates_dirty = 1; }
+    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) { inv[item] += 1; gates_dirty = 1; menu_dirty = 1; }
     check_goal();
 }
 
@@ -617,6 +682,8 @@ static void handle_command(void) {
     const uint16_t arg = mb_get16(MB_CMD_ARG);
     uint8_t done = 0;
     if (!vanilla) {
+        /* the pause menu closes first (S6); the command then runs as it would with the menu closed */
+        if (menu_open && (cmd == CMD_ARRIVE || cmd == CMD_PARK)) menu_open = 0;
         const uint8_t st = rom_state;
         if (cmd == CMD_ARRIVE) {
             /* ARRIVE in AWAIT_ARRIVAL, as the answer to an exit, as a host warp while PLAYING,
@@ -656,6 +723,7 @@ static void handle_input(void) {
     const uint8_t pad = pad_poll(0);
     const uint8_t pressed = pad & (uint8_t)~prev_pad;
     prev_pad = pad;
+    if (pressed & PAD_START) { open_menu(); return; } /* the pause menu (S6): no step this frame */
     uint8_t in;
     if (pressed & PAD_UP) in = IN_N;
     else if (pressed & PAD_RIGHT) in = IN_E;
@@ -817,7 +885,6 @@ int main(void) {
     vram_write(D + off_chr, chr_tiles * CHR_TILE_BYTES);
     pal_bg(D + off_palettes);
     pal_spr(D + off_palettes + 16);
-    hud_init();
     vram_upd[0] = NT_UPD_EOF;
     set_vram_update(vram_upd);
     ppu_on_all();
@@ -852,10 +919,14 @@ int main(void) {
         vram_upd[0] = NT_UPD_EOF; /* the NMI has written last frame's door cells */
         handle_command();
         if (rom_state == RS_PLAYING) apply_ring();
-        if (rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0)) handle_input();
+        const uint8_t in_room = rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0);
+        /* the menu was closed by a command that drew no room (an ARRIVE refused): draw it */
+        if (menu_stale && !menu_open && in_room) draw_room();
+        if (in_room) { if (menu_open) menu_input(); else handle_input(); }
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
         eval_room_gates(); /* the state after this frame's commands, ring and input */
-        if (rom_state == RS_PLAYING || rom_state == RS_EXIT_PENDING || (rom_state == RS_VANILLA && s_room != 0)) redraw_gates();
+        if (menu_open) redraw_menu();
+        else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) redraw_gates();
         draw_sprites();
         mirror_update();
     }

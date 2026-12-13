@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.5 (S4b).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.6 (S6).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -42,6 +42,15 @@ frame, and a 1-frame press on that frame was lost (≈102 % already at v0.4). At
 iteration is ≈93 % with no press lost (a jsnes fetch hook: cycles from `ppu_wait_nmi`'s return to its
 next entry, room draws excluded). A burst of N items now takes N frames to apply; the host side of
 §6.3 is unchanged.
+
+**v0.6 (S6): the pause menu.** The HUD strip below the room is gone. Start opens a full-screen menu
+(only while PLAYING, or VANILLA in a room) and closes it: one look per item id held, in item id order, no
+count (`layout.json` → `menu`, 7 a row). It is a flag (debug mirror `menu_open`, where `hud_slots` was), not
+a rom_state, so the protocol and the step are unchanged. An item's look is a sprite look: the menu draws it as
+background with the data's sprite palettes loaded as the background palettes (a sprite's colour 0 and the
+backdrop are the same byte), so it needs no data of its own. While it is open the d-pad and A do nothing, the
+ring still applies (a kind newly held appears, one slot a frame through the vblank buffer), and ARRIVE / PARK
+close it first and then run as before. Closing draws the room again.
 
 ## Files
 
