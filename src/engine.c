@@ -28,6 +28,9 @@
  * and the broken rocks are per visit: ARRIVE resets them. A refused move still turns the player (the maze's
  * facingAfterBump). A 14-cell-tall room is drawn at the usual origin with an 8 px vertical scroll (and its sprites
  * 8 px higher), so all of it shows inside the TV crop.
+ * The entries (⚖ the maintainer 2026-12-14 c99a6f27) are this room's usable actions, then Wait (always usable). A uses the
+ * selected entry, Select picks the next one, and the pause menu lists them grouped with a '>' marker that the d-pad
+ * moves (the selection). At a room load the selection stays if it is still an entry, else the first entry.
  *
  * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
@@ -218,7 +221,7 @@ static uint8_t use_packed(uint8_t k) {
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
     /* the footprint for this facing (N, E, S, W lists: u8 count, then s8 dx, s8 dy pairs) as a cell bitset */
-    uint8_t fp[32];
+    static uint8_t fp[32]; /* static: the soft stack between BSS and $0800 is small (measured ~90 bytes) */
     for (uint8_t b = 0; b < 32; b++) fp[b] = 0;
     uint16_t p = rd16(action_entry(k) + 3);
     for (uint8_t f = 0; f < s_facing; f++) p += 1 + (uint16_t)D[p] * 2;
@@ -660,6 +663,56 @@ static uint8_t loc_done(uint16_t loc) {
     return ((MB[mb_off_loc_checked + (i >> 3)] | MB[mb_off_loc_known + (i >> 3)]) & m) != 0;
 }
 
+/* packedStepper.js engineEntries / engineSelectStep / enginePadA (the S7 pad layer and selection; ⚖ the maintainer
+ * 2026-12-14 c99a6f27): the entries are this room's usable actions in name order, then Wait (name action_names + 1). */
+static int16_t room_action_index(uint8_t name) {
+    for (uint8_t k = 0; k < r_n_actions; k++) if (D[action_entry(k)] == name) return k;
+    return -1;
+}
+#define MAX_ENTRIES 9 /* 8 actions a room (MAX_ROOM_ACTIONS) + Wait */
+static uint8_t entries(uint8_t *out) {
+    uint8_t n = 0;
+    if (s_facing == NO_FACING) return 0;
+    for (uint8_t name = 1; name <= action_names && n < MAX_ENTRIES - 1; name++) {
+        const int16_t k = room_action_index(name);
+        if (k >= 0 && action_usable((uint8_t)k)) out[n++] = name;
+    }
+    out[n++] = (uint8_t)(action_names + 1);
+    return n;
+}
+static void select_on_arrive(void) {
+    uint8_t list[MAX_ENTRIES];
+    const uint8_t n = entries(list);
+    if (n == 0) return;
+    for (uint8_t i = 0; i < n; i++) if (list[i] == sel_action) return;
+    sel_action = list[0];
+}
+static void select_step(int8_t delta) {
+    uint8_t list[MAX_ENTRIES];
+    const uint8_t n = entries(list);
+    if (n == 0) return;
+    int8_t at = delta > 0 ? -1 : 0;
+    for (uint8_t i = 0; i < n; i++) if (list[i] == sel_action) at = (int8_t)i;
+    at = (int8_t)(at + delta);
+    if (at < 0) at = (int8_t)(n - 1);
+    if (at >= (int8_t)n) at = 0;
+    sel_action = list[(uint8_t)at];
+}
+static void select_next(void) { select_step(1); }
+static uint8_t pad_a(void) {
+    const uint8_t wait = (uint8_t)(action_names + 1);
+    if (sel_action == wait) return IN_WAIT;
+    int16_t k = sel_action == 0 ? -1 : room_action_index(sel_action);
+    if (k < 0) {
+        uint8_t list[MAX_ENTRIES];
+        entries(list);
+        sel_action = list[0];
+        if (sel_action == wait) return IN_WAIT;
+        k = room_action_index(sel_action);
+    }
+    return (uint8_t)(IN_USE + k);
+}
+
 /* The pause menu (0.6.0, S6; layout.json "menu"). Start opens it (PLAYING, or VANILLA in a room) and closes it.
  * The whole screen: one look per item id held (count >= 1), in item id order, no count; slot k at tile
  * (MENU_TILE_X + (k % MENU_PER_ROW) * MENU_PITCH, MENU_TILE_Y + (k / MENU_PER_ROW) * MENU_PITCH), so every look
@@ -677,16 +730,63 @@ static void menu_tile(uint8_t k, uint8_t *tx, uint8_t *ty) {
     *ty = (uint8_t)(MENU_TILE_Y + (k / MENU_PER_ROW) * MENU_PITCH);
 }
 
-/* menu_want = the looks of the held kinds in item id order, then 0 */
+/* menu_want = the looks of the held kinds in item id order, then 0. S7 (⚖ the maintainer 2026-12-14 bdd7c58b,
+ * c99a6f27), in a room with item actions the menu is grouped: the entries (this room's usable actions, each its icon
+ * item's look, in name order) from slot 0, ceil(action_names / 7) rows of them; Wait on the next row; then the other
+ * held items from a fresh row (an action's icon item is not repeated there while the action is listed). menu_entry[k]
+ * = the entry name in slot k (0 = not selectable). The marker '>' sits in the 2-tile gap left of the selected entry. */
+static uint8_t menu_entry[MENU_SLOTS];
+#define NO_MARKER 0xFF
+static uint8_t marker_want = NO_MARKER, marker_drawn = NO_MARKER;
+static uint16_t off_action_menu; /* header 0x3A */
+static uint8_t is_listed_icon(uint16_t id, const uint8_t *list, uint8_t n) {
+    for (uint8_t i = 0; i < n; i++) {
+        if (list[i] > action_names) continue;
+        if (rd16(off_action_menu + (uint16_t)(list[i] - 1) * 2) == id) return 1;
+    }
+    return 0;
+}
 static void menu_wanted(void) {
     uint8_t k = 0;
+    uint8_t list[MAX_ENTRIES];
+    const uint8_t n = (action_names != 0 && off_action_menu != 0) ? entries(list) : 0;
+    for (uint8_t i = 0; i < MENU_SLOTS; i++) menu_entry[i] = 0;
+    marker_want = NO_MARKER;
+    if (n != 0) {
+        const uint8_t a_rows = (uint8_t)((action_names + MENU_PER_ROW - 1) / MENU_PER_ROW);
+        for (uint8_t i = 0; i < n; i++) {
+            /* the actions from slot 0; Wait (the last entry) first in the row after the actions' rows */
+            const uint8_t slot = (i == n - 1) ? (uint8_t)(a_rows * MENU_PER_ROW) : i;
+            const uint8_t look = (i == n - 1) ? D[off_action_menu + (uint16_t)action_names * 2]
+                : D[off_item_looks + rd16(off_action_menu + (uint16_t)(list[i] - 1) * 2) - 1];
+            while (k < slot) menu_want[k++] = 0;
+            menu_want[k] = look;
+            menu_entry[k] = list[i];
+            if (list[i] == sel_action) marker_want = k;
+            k++;
+        }
+        while (k < (uint8_t)((a_rows + 1) * MENU_PER_ROW)) menu_want[k++] = 0;
+    }
     for (uint16_t id = 1; id <= item_count && k < MENU_SLOTS; id++) {
         if (inv[id] == 0) continue;
+        if (n != 0 && is_listed_icon(id, list, n)) continue;
         const uint8_t look = D[off_item_looks + id - 1];
         if (look == 0 || look > look_count) continue;
         menu_want[k++] = look;
     }
     while (k < MENU_SLOTS) menu_want[k++] = 0;
+}
+
+static void put_menu_look(uint8_t tx, uint8_t ty, uint8_t look) {
+    const uint16_t m = metatile(look);
+    for (uint8_t half = 0; half < 2; half++) {
+        vram_adr(NTADR_A(tx, ty + half));
+        vram_put(D[m + half * 2]);
+        vram_put(D[m + half * 2 + 1]);
+    }
+    uint8_t ai, am, ab;
+    attr_of(tx, ty, D[m + 4], &ai, &am, &ab);
+    attr_buf[ai] |= ab;
 }
 
 static void open_menu(void) {
@@ -704,15 +804,13 @@ static void open_menu(void) {
         if (!look) continue;
         uint8_t tx, ty;
         menu_tile(k, &tx, &ty);
-        const uint16_t m = metatile(look);
-        for (uint8_t half = 0; half < 2; half++) {
-            vram_adr(NTADR_A(tx, ty + half));
-            vram_put(D[m + half * 2]);
-            vram_put(D[m + half * 2 + 1]);
-        }
-        uint8_t ai, am, ab;
-        attr_of(tx, ty, D[m + 4], &ai, &am, &ab);
-        attr_buf[ai] |= ab;
+        put_menu_look(tx, ty, look);
+    }
+    marker_drawn = marker_want;
+    if (marker_want != NO_MARKER) {
+        uint8_t tx, ty;
+        menu_tile(marker_want, &tx, &ty);
+        put_menu_look((uint8_t)(tx - 2), ty, D[off_action_menu + (uint16_t)action_names * 2 + 1]);
     }
     vram_adr(NAMETABLE_A + 960);
     vram_write(attr_buf, 64);
@@ -723,7 +821,8 @@ static void open_menu(void) {
     prev_pad = pad_poll(0); /* as draw_room: the frames with rendering off polled nothing */
 }
 
-/* A kind held since the menu was drawn: queue the first slot that differs (one a frame). */
+/* A kind held since the menu was drawn, or the selection moved: queue the first slot that differs, then the marker
+ * (blank the old, draw the new), one cell a frame. */
 static void redraw_menu(void) {
     if (!menu_dirty) return;
     menu_wanted();
@@ -735,10 +834,25 @@ static void redraw_menu(void) {
         queue_cell(tx, ty, menu_want[k]);
         return;
     }
+    if (marker_drawn != marker_want) {
+        uint8_t tx, ty;
+        if (marker_drawn != NO_MARKER) {
+            menu_tile(marker_drawn, &tx, &ty);
+            queue_cell((uint8_t)(tx - 2), ty, 0);
+            marker_drawn = NO_MARKER;
+            return;
+        }
+        menu_tile(marker_want, &tx, &ty);
+        queue_cell((uint8_t)(tx - 2), ty, D[off_action_menu + (uint16_t)action_names * 2 + 1]);
+        marker_drawn = marker_want;
+        return;
+    }
     menu_dirty = 0;
 }
 
-/* While the menu is open: Start closes it (the room drawn again); every other button does nothing. */
+/* While the menu is open: Start closes it (the room drawn again). S7, in a room with item actions: the d-pad moves
+ * the marker over the entries and moving it IS the selection (left/up previous, right/down next, cyclic), Select
+ * = next (packedStepper.js engineMenuMove); A and B do nothing. */
 static void menu_input(void) {
     const uint8_t pad = pad_poll(0);
     const uint8_t pressed = pad & (uint8_t)~prev_pad;
@@ -746,7 +860,11 @@ static void menu_input(void) {
     if (pressed & PAD_START) {
         menu_open = 0;
         draw_room();
+        return;
     }
+    if (s_facing == NO_FACING) return;
+    if (pressed & (PAD_SELECT | PAD_RIGHT | PAD_DOWN)) { select_step(1); menu_dirty = 1; }
+    else if (pressed & (PAD_LEFT | PAD_UP)) { select_step(-1); menu_dirty = 1; }
 }
 
 /* The player first (lowest OAM index: drawn over everything), then each location of the room
@@ -785,6 +903,7 @@ static void grant(uint16_t item) {
 static uint8_t engine_arrive(uint16_t entrance_id) {
     if (entrance_id < 1 || entrance_id > entrance_count) return 0;
     arrive(entrance_id);
+    select_on_arrive(); /* S7: the selection stays if still an entry, else the first */
     pending_exit = 0;
     set_state(vanilla ? RS_VANILLA : RS_PLAYING);
     mb_put_place();
@@ -853,28 +972,6 @@ static void handle_command(void) {
     last_cmd_done = done;
     n_cmds += 1;
     MB[MB_CMD_ACK] = seq;
-}
-
-/* packedStepper.js engineSelectNext / enginePadA (the S7 pad layer) */
-static int16_t room_action_index(uint8_t name) {
-    for (uint8_t k = 0; k < r_n_actions; k++) if (D[action_entry(k)] == name) return k;
-    return -1;
-}
-static void select_next(void) {
-    for (uint8_t i = 1; i <= action_names; i++) {
-        const uint8_t cand = (uint8_t)(((uint16_t)sel_action + i - 1) % action_names + 1);
-        const int16_t k = room_action_index(cand);
-        if (k >= 0 && action_usable((uint8_t)k)) { sel_action = cand; return; }
-    }
-}
-static uint8_t pad_a(void) {
-    int16_t k = sel_action == 0 ? -1 : room_action_index(sel_action);
-    if (k < 0) {
-        for (k = 0; k < r_n_actions; k++) if (action_usable((uint8_t)k)) break;
-        if (k == r_n_actions) return 0xFF;
-        sel_action = D[action_entry((uint8_t)k)];
-    }
-    return (uint8_t)(IN_USE + k);
 }
 
 /* engineInput: stepPacked, then 6.4 (loc_checked; VANILLA grants the vanilla item), then
@@ -981,6 +1078,7 @@ static uint8_t data_ok(void) {
     action_names = D[0x32];
     off_room_ext = rd16(0x34);
     for (uint8_t f = 0; f < 4; f++) look_facing[f] = D[0x36 + f];
+    off_action_menu = rd16(0x3A);
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
     /* the art: 1..256 tiles; every fixed look a real id (gate/location looks are checked where
      * they are drawn: an id outside 1..look_count is never in packWorld's output) */
