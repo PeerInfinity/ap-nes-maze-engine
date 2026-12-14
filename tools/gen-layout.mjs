@@ -28,6 +28,16 @@ h.push(`#define MAILBOX_ADDR ${hex(PRG_RAM + n(L.mailbox.offset))}`);
 h.push(`#define MAILBOX_MAX ${hex(L.mailbox.max_size)}`);
 for (const [k, v] of Object.entries(L.mailbox.fixed)) h.push(`#define MB_${up(k)} ${hex(v, 2)}`);
 h.push(`#define DBG_ADDR ${hex(PRG_RAM + n(L.debug_mirror.offset))}`);
+if (L.state) {
+    if (L.state.space !== 1) throw new Error('gen-layout: the engine state block lives in PRG-RAM (space 1)');
+    const lo = n(L.state.offset), hi = lo + n(L.state.size);
+    const clash = (o, sz) => lo < o + sz && o < hi;
+    if (clash(n(L.mailbox.offset), n(L.mailbox.max_size)) || clash(n(L.debug_mirror.offset), n(L.debug_mirror.size))) {
+        throw new Error('gen-layout: the state block overlaps the mailbox or the debug mirror');
+    }
+    h.push(`#define STATE_ADDR ${hex(PRG_RAM + lo)}`);
+    h.push(`#define STATE_SIZE ${hex(L.state.size)}`);
+}
 h.push(`#define DBG_SIZE ${hex(L.debug_mirror.size)}`);
 for (const [k, v] of Object.entries(L.debug_mirror.fields)) h.push(`#define DBG_${up(k)} ${hex(v, 3)}`);
 for (const [k, v] of Object.entries(L.engine_errors)) h.push(`#define ERR_${k} ${v}`);

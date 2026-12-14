@@ -32,6 +32,15 @@
  * selected entry, Select picks the next one, and the pause menu lists them grouped with a '>' marker that the d-pad
  * moves (the selection). At a room load the selection stays if it is still an entry, else the first entry.
  *
+ * v0.8 (S8, APMZ v4): BLOCKS, SINKS AND BUTTONS (packedStepper.js S8 section; the maze's `step` is the reference).
+ * Walking into a walk block pushes it one cell; a struck block moves when an action that pushes it is used with it in
+ * the footprint (the way the player faces). A block pushed onto a sink cell is gone for the visit. A button derives its
+ * token (an id above item_count in inv[], never an AP item) while the player or a block is on it, or (a latch) once
+ * latched this visit; a gate naming a token is evaluated by the ROM in both gate modes. Blocks and latches are per
+ * visit: ARRIVE lays the room again. Looks (⚖ the maintainer 2026-12-14 31a25dc5 Q-S8-2): a block, a struck block, a
+ * button up and down (chr.js); a sunk block leaves the cell's own look. A push's cells are redrawn one a frame, and a
+ * press made meanwhile is held and applied on the first frame after the last cell (Q-S8-3, "Hold and apply").
+ *
  * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
 #include <stdint.h>
@@ -72,6 +81,9 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define MB ((volatile uint8_t *)MAILBOX_ADDR)
 #define DBG ((volatile uint8_t *)DBG_ADDR)
 
+/* 0.8.0 (S8): code placed in PRG bank 1 ($A000, mapped once at boot and never switched; link/engine.ld) */
+#define BANK1 __attribute__((section(".prg_bank1"), noinline))
+
 static uint16_t rd16(uint16_t off) { return (uint16_t)D[off] | ((uint16_t)D[off + 1] << 8); }
 
 /* header fields, read once at boot */
@@ -85,6 +97,29 @@ static uint8_t look_count, look_floor, look_wall, look_exit, look_entrance, look
 static uint8_t action_names;     /* header 0x32: the world's distinct action ids; 0 = no item actions anywhere */
 static uint16_t off_room_ext;    /* header 0x34 */
 static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S W (0 = look_player) */
+/* v4 (S8): blocks, sinks, buttons (header 0x3C, 0x3E) */
+#define ROOM_BLOCKS_BYTES 6
+#define BLOCK_ENTRY_BYTES 3
+#define BUTTON_ENTRY_BYTES 4
+#define BLOCK_WALK 1
+#define BUTTON_LATCH 1
+#define MAX_ROOM_BLOCKS 16
+#define MAX_ROOM_BUTTONS 32
+#define NO_CELL 0xFF
+static uint16_t off_room_blocks, off_token_gates; /* 0 = no room has one */
+static uint8_t token_count;
+static uint8_t look_block_walk, look_block_struck, look_button_up, look_button_down;
+static uint16_t r_off_blocks, r_off_buttons, r_off_sinks;
+static uint8_t r_n_blocks, r_n_buttons;
+/* the per-visit state lives in PRG-RAM (layout.json "state"): internal RAM is nearly full */
+#define ST ((uint8_t *)STATE_ADDR)
+#define ST_BLOCKS 0x00  /* 16: the cell of the room's block i, NO_CELL = sunk / none */
+#define ST_LATCHED 0x10 /* 4: bit i = button i latched this visit */
+#define ST_DIRTY 0x14   /* 32: the cells whose look changed and wait for a redraw (one a frame) */
+static uint8_t dirty_n;      /* cells marked in ST_DIRTY */
+static uint8_t push_hold;    /* 1 while a push's cells are being redrawn: a press is held (Q-S8-3) */
+static uint8_t held_press, held_b;
+static uint8_t btn_down[4];  /* bit i = button i drawn down */
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
@@ -138,8 +173,9 @@ static uint8_t eval_bytecode(uint16_t pc) {
             const uint16_t item = rd16(pc + 1);
             const uint8_t need = D[pc + 3];
             /* JS: (counts[item] | 0) — an id the counts array lacks reads 0.
-             * DIFFERS: the C array has 256 slots and item ids above item_count read 0. */
-            const uint8_t have = (item != 0 && item <= item_count) ? inv[item] : 0;
+             * DIFFERS: the C array has 256 slots and ids above item_count + token_count read 0 (v4: a token's id
+             * is item_count + token, its slot set by after_step). */
+            const uint8_t have = (item != 0 && item <= (uint16_t)(item_count + token_count)) ? inv[item] : 0;
             /* DIFFERS: JS writes past a 16-slot Uint8Array silently; the C refuses (closed). */
             if (sp >= MAX_STACK) { fail(ERR_STACK); return 0; }
             stack[sp] = have >= need ? 1 : 0;
@@ -172,11 +208,19 @@ static uint8_t eval_bytecode(uint16_t pc) {
 }
 
 /* ---- packedStepper.js gateOpen, transcribed ---- */
+/* bit k of a byte, by table: the 6502 has no shift by a variable (a shift loop or a helper call each time) */
+static const uint8_t BIT8[8] = { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
+/* v4: does the gate's rule name a token (header 0x3C's token-gate bitset)? */
+static uint8_t is_token_gate(uint16_t gate_id) {
+    const uint16_t g = gate_id - 1;
+    return off_token_gates != 0 && (D[off_token_gates + (g >> 3)] & BIT8[(uint8_t)g & 7]) != 0;
+}
 static uint8_t gate_open(uint16_t gate_id) {
     /* DIFFERS: JS indexes gateOffset[] / gateBits[] with any id; the C answers an id
      * outside 1..gate_count closed. packWorld never writes one. */
     if (gate_id == 0 || gate_id > gate_count) return 0;
-    if (gate_mode == GATE_MODE_HOST_GATES) {
+    /* v4: a gate naming a token is the ROM's to evaluate (the host cannot see the stance) */
+    if (gate_mode == GATE_MODE_HOST_GATES && !is_token_gate(gate_id)) {
         const uint16_t i = gate_id - 1;
         return (MB[mb_off_gates + (i >> 3)] >> (i & 7)) & 1;
     }
@@ -195,7 +239,7 @@ static uint8_t broken_bit(uint8_t i) { return (s_broken[i >> 3] >> (i & 7)) & 1;
  * and the gate pass ask it for every gate, and an overlay walk per ask overran the frame (measured, S7). */
 static uint8_t broken_cells[32];
 static uint16_t rock_off[32]; /* the room's rock list entries (ARRIVE) */
-#define CELL_BIT(set, c) (((set)[(c) >> 3] >> ((c) & 7)) & 1)
+#define CELL_BIT(set, c) (((set)[(c) >> 3] & BIT8[(c) & 7]) != 0)
 /* A macro, guarded on the room having rocks: the door redraw asks it for every gate every frame, and as a call it cost
  * topdown AP_1's burst frame ~1,000 cycles in a room without rocks (measured, S7). */
 #define rock_broken_at(ov, n, cell) (r_n_rocks != 0 && CELL_BIT(broken_cells, (cell)))
@@ -207,18 +251,135 @@ static void rebuild_broken_cells(uint16_t ov, uint8_t n) {
     }
 }
 
+/* ---- v4 (S8): blocks, sinks, buttons (packedStepper.js blockAt, effective, noteLatches, blockMayEnter) ---- */
+static uint8_t block_at(uint8_t cell) {
+    for (uint8_t i = 0; i < r_n_blocks; i++) if (ST[ST_BLOCKS + i] == cell) return i;
+    return NO_CELL;
+}
+static uint8_t is_sink(uint8_t cell) { return r_off_sinks != 0 && CELL_BIT(D + r_off_sinks, cell); }
+static uint8_t is_wall(uint16_t re, uint8_t cell) { return CELL_BIT(D + rd16(re + 4), cell); }
+static uint16_t button_entry(uint8_t b) { return r_off_buttons + 1 + (uint16_t)b * BUTTON_ENTRY_BYTES; }
+static void mark_dirty(uint8_t cell) {
+    if (CELL_BIT(ST + ST_DIRTY, cell)) return;
+    ST[ST_DIRTY + (cell >> 3)] |= BIT8[cell & 7];
+    dirty_n += 1;
+}
+static uint8_t gates_dirty;
+static uint8_t tokens_dirty; /* v4: a token changed: the token gates are evaluated again (eval_room_gates) */
+static uint8_t r_width, r_player_cell; /* the room's width and the player's cell, set by after_step's caller paths */
+/*
+ * The maze's noteLatches, then the tokens, then the buttons whose look changed (a redraw). One pass: a button is
+ * PRESSED when the player or a block is on its cell (packedStepper.js pressedNow); a latch pressed now latches; a button
+ * is DOWN when pressed, or a latch latched this visit or whose event item is carried (packedStepper.js effective).
+ * btn_down keeps what is drawn (cell_look reads it); a token is held while any of its buttons is down.
+ */
+static void after_step(void) {
+    if (r_n_buttons == 0) return;
+    r_player_cell = (uint8_t)(s_y * r_width + s_x);
+    static uint8_t down[4];
+    static uint8_t want[32];
+    for (uint8_t i = 0; i < 4; i++) down[i] = 0;
+    uint16_t e = r_off_buttons + 1;
+    for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
+        const uint8_t cell = D[e], bit = BIT8[b & 7], byte = b >> 3;
+        uint8_t pressed = cell == r_player_cell;
+        for (uint8_t i = 0; !pressed && i < r_n_blocks; i++) if (ST[ST_BLOCKS + i] == cell) pressed = 1;
+        if (pressed) {
+            down[byte] |= bit;
+            if (D[e + 2] & BUTTON_LATCH) ST[ST_LATCHED + byte] |= bit;
+        } else if ((D[e + 2] & BUTTON_LATCH) && ((ST[ST_LATCHED + byte] & bit) || (D[e + 3] != 0 && inv[D[e + 3]] != 0))) {
+            down[byte] |= bit;
+        }
+    }
+    if (token_count != 0) {
+        for (uint8_t i = 0; i <= (token_count >> 3); i++) want[i] = 0;
+        e = r_off_buttons + 1;
+        for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
+            const uint8_t t = D[e + 1];
+            if (t != 0 && (down[b >> 3] & BIT8[b & 7])) want[t >> 3] |= BIT8[t & 7];
+        }
+        for (uint16_t t = 1; t <= token_count; t++) {
+            const uint8_t v = (want[t >> 3] & BIT8[(uint8_t)t & 7]) != 0;
+            if (inv[item_count + t] != v) { inv[item_count + t] = v; tokens_dirty = 1; }
+        }
+    }
+    e = r_off_buttons + 1;
+    for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
+        const uint8_t byte = b >> 3, bit = BIT8[b & 7];
+        if (((down[byte] ^ btn_down[byte]) & bit) == 0) continue;
+        btn_down[byte] ^= bit;
+        mark_dirty(D[e]);
+    }
+}
+/* a room with tokens but no buttons holds none (arrive) */
+static void clear_tokens(void) {
+    for (uint16_t t = 1; t <= token_count; t++) if (inv[item_count + t]) { inv[item_count + t] = 0; gates_dirty = 1; }
+}
+/* any gate on the cell shut (not open, no broken rock opening it) */
+static uint8_t cell_shut(uint16_t ov, uint8_t n, uint8_t cell);
+/* may a block move onto (x, y): on the grid, floor or a sink, no block, not the player, no shut gate unless it sinks */
+static uint8_t block_may_enter(uint16_t re, uint16_t ov, uint8_t n, int16_t x, int16_t y) {
+    const uint8_t width = D[re], height = D[re + 1];
+    if (x < 0 || y < 0 || x >= width || y >= height) return 0;
+    const uint8_t c = (uint8_t)(y * width + x);
+    const uint8_t sink = is_sink(c);
+    if (is_wall(re, c) && !sink) return 0;
+    if (block_at(c) != NO_CELL) return 0;
+    if (s_x == x && s_y == y) return 0;
+    return sink || !cell_shut(ov, n, c);
+}
+/* block i to cell c, or gone into a sink; both cells redrawn (a sink's own look does not change) */
+static uint8_t pushed;
+static void move_block(uint8_t i, uint8_t c) {
+    mark_dirty(ST[ST_BLOCKS + i]);
+    if (is_sink(c)) ST[ST_BLOCKS + i] = NO_CELL;
+    else { ST[ST_BLOCKS + i] = c; mark_dirty(c); }
+    pushed = 1;
+}
+
 /* the room's action k (k < r_n_actions) */
 static uint16_t action_entry(uint8_t k) { return r_off_actions + (uint16_t)k * ACTION_ENTRY_BYTES; }
 static uint8_t action_usable(uint8_t k) { return eval_bytecode(rd16(action_entry(k) + 1)); }
 
 /* packedStepper.js usePacked: USE of the room's action k. Returns 1 accepted (s_broken updated), 0 refused. */
-static uint8_t use_packed(uint8_t k) {
+BANK1 static uint8_t use_packed(uint8_t k) {
     if (s_facing == NO_FACING || k >= r_n_actions) return 0;
     if (!action_usable(k)) return 0;
     const uint16_t re = room_entry(s_room);
     const uint8_t width = D[re], height = D[re + 1];
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
+    /* v4: the blocks this use pushes, asked of the state BEFORE the use (the rocks it breaks below open nothing for
+     * them): the footprint cells farthest along the facing first, then y, then x (packedStepper.js strikePushes) */
+    if (r_n_blocks != 0) {
+        static uint8_t fc[16];
+        static int8_t ff[16];
+        uint8_t nc = 0;
+        uint16_t q = rd16(action_entry(k) + 3);
+        for (uint8_t f = 0; f < s_facing; f++) q += 1 + (uint16_t)D[q] * 2;
+        const uint8_t mq = D[q];
+        q += 1;
+        for (uint8_t j = 0; j < mq && nc < 16; j++, q += 2) {
+            const int8_t ox = (int8_t)D[q], oy = (int8_t)D[q + 1];
+            const int16_t cx = (int16_t)s_x + ox, cy = (int16_t)s_y + oy;
+            if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
+            const int8_t far = (int8_t)(ox * DX[s_facing] + oy * DY[s_facing]);
+            const uint8_t c = (uint8_t)(cy * width + cx);
+            uint8_t at = nc;
+            /* cells are row-major, so (y, x) order is the cell order */
+            while (at > 0 && !(ff[at - 1] > far || (ff[at - 1] == far && fc[at - 1] < c))) { fc[at] = fc[at - 1]; ff[at] = ff[at - 1]; at--; }
+            fc[at] = c;
+            ff[at] = far;
+            nc += 1;
+        }
+        for (uint8_t j = 0; j < nc; j++) {
+            const uint8_t i = block_at(fc[j]);
+            if (i == NO_CELL || !((D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES + 2] >> k) & 1)) continue;
+            const int16_t tx = (int16_t)(fc[j] % width) + DX[s_facing], ty = (int16_t)(fc[j] / width) + DY[s_facing];
+            if (!block_may_enter(re, ov, n, tx, ty)) continue;
+            move_block(i, (uint8_t)(ty * width + tx));
+        }
+    }
     /* the footprint for this facing (N, E, S, W lists: u8 count, then s8 dx, s8 dy pairs) as a cell bitset */
     static uint8_t fp[32]; /* static: the soft stack between BSS and $0800 is small (measured ~90 bytes) */
     for (uint8_t b = 0; b < 32; b++) fp[b] = 0;
@@ -304,6 +465,19 @@ static uint8_t step_packed(uint8_t input) {
             exit_entrance = rd16(o + 4);
         }
     }
+    /* v4: a block on the target is pushed on, or the move is refused */
+    const uint8_t b = r_n_blocks ? block_at(cell) : NO_CELL;
+    if (b != NO_CELL) {
+        if (!(D[r_off_blocks + 1 + (uint16_t)b * BLOCK_ENTRY_BYTES + 1] & BLOCK_WALK)) return 0;
+        const int16_t bx = nx + DX[input], by = ny + DY[input];
+        if (bx < 0 || by < 0 || bx >= width || by >= height) return 0;
+        const uint8_t beyond = (uint8_t)(by * width + bx);
+        const uint8_t sink = is_sink(beyond);
+        if (is_wall(re, beyond) && !sink) return 0;
+        if (block_at(beyond) != NO_CELL) return 0;
+        if (!sink && cell_shut(ov, n, beyond)) return 0;
+        move_block(b, beyond);
+    }
     s_x = (uint8_t)nx;
     s_y = (uint8_t)ny;
     s_turn += 1;
@@ -315,8 +489,17 @@ static uint8_t step_packed(uint8_t input) {
     return 1;
 }
 
+static uint8_t cell_shut(uint16_t ov, uint8_t n, uint8_t cell) {
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o] != cell || D[o + 1] != KIND_GATE) continue;
+        if (!gate_open(rd16(o + 2)) && !rock_broken_at(ov, n, cell)) return 1;
+    }
+    return 0;
+}
+
 /* ---- packedStepper.js arrive, transcribed (turn is kept) ---- */
-static void arrive(uint16_t entrance_id) {
+BANK1 static void arrive(uint16_t entrance_id) {
     const uint16_t e = off_entrances + (uint16_t)(entrance_id - 1) * ENTRANCE_ENTRY_BYTES;
     s_room = rd16(e);
     s_x = D[e + 2];
@@ -340,6 +523,28 @@ static void arrive(uint16_t entrance_id) {
         for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += 3 + (uint16_t)D[q + 2] * 3; }
     }
     for (uint8_t b = 0; b < 32; b++) broken_cells[b] = 0;
+    /* v4: the room's blocks where it lays them, nothing latched, nothing to redraw (draw_room draws it all) */
+    r_off_blocks = r_off_buttons = r_off_sinks = 0;
+    r_n_blocks = r_n_buttons = 0;
+    if (off_room_blocks != 0) {
+        const uint16_t x = off_room_blocks + (uint16_t)(s_room - 1) * ROOM_BLOCKS_BYTES;
+        r_off_blocks = rd16(x);
+        r_off_buttons = rd16(x + 2);
+        r_off_sinks = rd16(x + 4);
+        r_n_blocks = r_off_blocks ? D[r_off_blocks] : 0;
+        r_n_buttons = r_off_buttons ? D[r_off_buttons] : 0;
+        if (r_n_blocks > MAX_ROOM_BLOCKS) r_n_blocks = MAX_ROOM_BLOCKS;   /* packWorld refuses more */
+        if (r_n_buttons > MAX_ROOM_BUTTONS) r_n_buttons = MAX_ROOM_BUTTONS;
+    }
+    for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) ST[ST_BLOCKS + i] = i < r_n_blocks ? D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES] : NO_CELL;
+    for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
+    r_width = D[room_entry(s_room)];
+    after_step(); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
+    if (token_count != 0 && r_n_buttons == 0) clear_tokens(); /* a room without buttons holds no token */
+    for (uint8_t i = 0; i < 32; i++) ST[ST_DIRTY + i] = 0;
+    dirty_n = 0;
+    push_hold = 0;
+    held_press = 0;
 }
 
 /* ---- mailbox helpers ---- */
@@ -370,9 +575,8 @@ static void set_state(uint8_t st) {
  * changed: an item granted (gates_dirty), another room, another gate_mode, or (HOST_GATES) other
  * gate bits in the mailbox. Evaluating every gate every frame, twice, overran the frame in
  * procgen_topdown/AP_1's 11-location room and a one-frame press was missed (measured, S3d). */
-static uint8_t room_gate_open[256];
+#define room_gate_open (ST + 0x140) /* 0.8.0: in PRG-RAM (layout.json "state") */
 static uint8_t room_gates_n; /* gate entries on the current room's overlay */
-static uint8_t gates_dirty = 1;
 static uint16_t gates_room;
 static uint8_t gates_mode;
 static uint8_t gates_host[32]; /* the HOST_GATES bits the answers were computed from */
@@ -386,15 +590,27 @@ static void eval_room_gates(void) {
             if (b != gates_host[i]) { gates_host[i] = b; dirty = 1; }
         }
     }
-    if (!dirty) return;
+    const uint16_t ov = rd16(room_entry(s_room) + 6);
+    const uint8_t n = D[ov];
+    if (!dirty) {
+        /* v4: only the tokens changed: only the gates naming a token are evaluated again */
+        if (!tokens_dirty) return;
+        tokens_dirty = 0;
+        uint16_t o = ov + 1;
+        for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
+            if (D[o + 1] != KIND_GATE) continue;
+            const uint16_t id = rd16(o + 2);
+            if (id >= 1 && id <= gate_count && is_token_gate(id)) room_gate_open[i] = gate_open(id);
+        }
+        return;
+    }
     gates_dirty = 0;
+    tokens_dirty = 0;
     gates_room = s_room;
     gates_mode = gate_mode;
     room_gates_n = 0;
-    const uint16_t ov = rd16(room_entry(s_room) + 6);
-    const uint8_t n = D[ov];
-    for (uint8_t i = 0; i < n; i++) {
-        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+    uint16_t o = ov + 1;
+    for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
         room_gate_open[i] = 0;
         if (D[o + 1] != KIND_GATE) continue;
         room_gates_n += 1;
@@ -426,16 +642,17 @@ static void mirror_update(void) {
     if (room_gates_n) {
         const uint16_t ov = rd16(room_entry(s_room) + 6);
         const uint8_t n = D[ov];
-        for (uint8_t i = 0; i < n; i++) {
+        uint16_t o = ov + 3;
+        for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
             if (!room_gate_open[i]) continue;
-            const uint16_t b = rd16(ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES + 2) - 1;
-            DBG[DBG_GATE_BITS + (b >> 3)] |= (uint8_t)(1 << (b & 7));
+            const uint16_t b = rd16(o) - 1;
+            DBG[DBG_GATE_BITS + (b >> 3)] |= BIT8[(uint8_t)b & 7];
         }
     }
     DBG[DBG_ROOM_GATE_N] = room_gates_n;
-    /* inv[] above item_count is never set (grant refuses those ids) and the mirror was zeroed at
-     * boot, so only 0..item_count is copied (the whole 256 every frame cost the frame, S3d) */
-    for (uint16_t i = 0; i <= item_count; i++) DBG[DBG_INVENTORY + i] = inv[i];
+    /* inv[] above item_count + token_count is never set (grant refuses item ids above item_count) and the mirror
+     * was zeroed at boot, so only 0..item_count + token_count is copied (the whole 256 every frame cost the frame, S3d) */
+    for (uint16_t i = 0; i <= item_count + token_count; i++) DBG[DBG_INVENTORY + i] = inv[i]; /* v4: the tokens too */
     DBG[DBG_ENGINE_ERROR] = engine_error;
     DBG[DBG_GOAL] = goal;
     dbg_put16(DBG_ITEMS_PROCESSED, items_processed);
@@ -454,6 +671,9 @@ static void mirror_update(void) {
     DBG[DBG_SEL_ACTION] = sel_action;
     for (uint8_t b = 0; b < 4; b++) DBG[DBG_BROKEN + b] = s_broken[b];
     DBG[DBG_ROOM_ACTIONS] = r_n_actions;
+    for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) DBG[DBG_BLOCKS + i] = ST[ST_BLOCKS + i];
+    for (uint8_t i = 0; i < 4; i++) DBG[DBG_LATCHED + i] = ST[ST_LATCHED + i];
+    DBG[DBG_PUSH_HOLD] = push_hold;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -480,6 +700,14 @@ static uint16_t metatile(uint8_t look) { return off_metatiles + (uint16_t)(look 
  * the NES reduces both to the cell beneath. Locations are sprites (draw_sprites). */
 static uint8_t cell_look(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
     if ((D[rd16(re + 4) + (cell >> 3)] >> (cell & 7)) & 1) return look_wall;
+    /* v4: a block, then a button, over whatever the cell is (the maze draws its live markers last) */
+    if (r_n_blocks != 0) {
+        const uint8_t b = block_at(cell);
+        if (b != NO_CELL) return (D[r_off_blocks + 1 + (uint16_t)b * BLOCK_ENTRY_BYTES + 1] & BLOCK_WALK) ? look_block_walk : look_block_struck;
+    }
+    for (uint8_t b = 0; b < r_n_buttons; b++) {
+        if (D[button_entry(b)] == cell) return (btn_down[b >> 3] & BIT8[b & 7]) ? look_button_down : look_button_up;
+    }
     uint8_t exit = 0;
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
@@ -505,7 +733,7 @@ static uint8_t row_looks[16];
 #define VRAM_UPD_CELLS 1 /* 0.5.0 (S4b): one cell a frame; 4 a frame overran topdown AP_1's busiest room when a burst opened several gates */
 #define VRAM_UPD_CELL_BYTES 13 /* 2 rows: MSB|HORZ, LSB, 2, t, t (5 each); the attribute byte: MSB, LSB, a (3) */
 static uint8_t vram_upd[VRAM_UPD_CELLS * VRAM_UPD_CELL_BYTES + 1];
-static uint8_t gate_drawn[256];
+#define gate_drawn (ST + 0x40) /* 0.8.0: in PRG-RAM (layout.json "state") */
 
 /* the attribute byte (index), the quadrant's bits (mask) and the sub-palette's bits there, of the 16x16 block
  * whose top-left tile is (tx, ty): tx and ty even, so the block is exactly one quadrant */
@@ -516,9 +744,9 @@ static void attr_of(uint8_t tx, uint8_t ty, uint8_t sub, uint8_t *index, uint8_t
     *bits = (uint8_t)((sub & 3) << shift);
 }
 
-static void room_sprites_init(void);
+BANK1 static void room_sprites_init(void);
 
-static void draw_room(void) {
+BANK1 static void draw_room(void) {
     vram_upd[0] = NT_UPD_EOF; /* nothing queued for the room being left */
     ppu_off();
     pal_bg(D + off_palettes); /* the room's (the pause menu shows the sprite palettes as bg); written at the next vblank */
@@ -558,6 +786,10 @@ static void draw_room(void) {
         gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? (gate_open(rd16(o + 2)) || rock_broken_at(ov, n, D[o])) : 0;
     }
     room_sprites_init();
+    for (uint8_t i = 0; i < 32; i++) ST[ST_DIRTY + i] = 0;
+    dirty_n = 0;
+    push_hold = 0;
+    held_press = 0;
     ppu_on_all();
     /* ppu_off / ppu_on_all each wait for a frame, so the pad was not polled while the room
      * was drawn: read it now, or a release in those frames is missed and the next press of
@@ -593,6 +825,33 @@ static void queue_cell(uint8_t tx, uint8_t ty, uint8_t look) {
      * goes in last. Applied twice (an NMI before the next frame_tick) it writes the same bytes. */
     vram_upd[k] = NT_UPD_EOF;
     vram_upd[0] = first;
+}
+
+/* v4: queue the first cell whose block / button look changed (one a frame); 1 when one was queued. The last one
+ * queued ends push_hold: its vblank write happens before the next frame's input (Q-S8-3). */
+static uint8_t redraw_cells(void) {
+    if (dirty_n == 0) { push_hold = 0; return 0; }
+    const uint16_t re = room_entry(s_room);
+    const uint8_t width = D[re];
+    const uint16_t ov = rd16(re + 6);
+    const uint8_t n = D[ov];
+    for (uint8_t i = 0; i < 32; i++) {
+        const uint8_t bits = ST[ST_DIRTY + i];
+        if (bits == 0) continue;
+        uint8_t k = 0;
+        while (!((bits >> k) & 1)) k++;
+        ST[ST_DIRTY + i] = (uint8_t)(bits & ~(1 << k));
+        dirty_n -= 1;
+        if (dirty_n == 0) push_hold = 0;
+        const uint8_t cell = (uint8_t)(i * 8 + k);
+        uint8_t cx = cell, cy = 0; /* cell / width and cell % width by subtraction (≤ 14 rows; no divide call) */
+        while (cx >= width) { cx -= width; cy++; }
+        queue_cell((uint8_t)(ROOM_OX + cx * 2), (uint8_t)(ROOM_OY + cy * 2), cell_look(re, ov, n, cell));
+        return 1;
+    }
+    dirty_n = 0;
+    push_hold = 0;
+    return 0;
 }
 
 /* Queue the cell whose gate opened or closed since it was drawn (see gate_drawn), from this frame's
@@ -634,7 +893,7 @@ static uint8_t rl_n;
 static uint16_t rl_loc[ROOM_LOC_MAX];
 static uint8_t rl_x[ROOM_LOC_MAX], rl_y[ROOM_LOC_MAX], rl_look[ROOM_LOC_MAX];
 
-static void room_sprites_init(void) {
+BANK1 static void room_sprites_init(void) {
     rl_n = 0;
     const uint16_t re = room_entry(s_room);
     const uint8_t width = D[re];
@@ -658,7 +917,7 @@ static void room_sprites_init(void) {
 
 static uint8_t loc_done(uint16_t loc) {
     const uint16_t i = loc - 1;
-    const uint8_t m = (uint8_t)(1 << (i & 7));
+    const uint8_t m = BIT8[(uint8_t)i & 7]; /* 0.8.0: by table (this runs per location sprite, every frame) */
     return ((MB[mb_off_loc_checked + (i >> 3)] | MB[mb_off_loc_known + (i >> 3)]) & m) != 0;
 }
 
@@ -745,7 +1004,7 @@ static uint8_t is_listed_icon(uint16_t id, const uint8_t *list, uint8_t n) {
     }
     return 0;
 }
-static void menu_wanted(void) {
+BANK1 static void menu_wanted(void) {
     uint8_t k = 0;
     uint8_t list[MAX_ENTRIES];
     const uint8_t n = (action_names != 0 && off_action_menu != 0) ? entries(list) : 0;
@@ -776,7 +1035,7 @@ static void menu_wanted(void) {
     while (k < MENU_SLOTS) menu_want[k++] = 0;
 }
 
-static void put_menu_look(uint8_t tx, uint8_t ty, uint8_t look) {
+BANK1 static void put_menu_look(uint8_t tx, uint8_t ty, uint8_t look) {
     const uint16_t m = metatile(look);
     for (uint8_t half = 0; half < 2; half++) {
         vram_adr(NTADR_A(tx, ty + half));
@@ -788,7 +1047,7 @@ static void put_menu_look(uint8_t tx, uint8_t ty, uint8_t look) {
     attr_buf[ai] |= ab;
 }
 
-static void open_menu(void) {
+BANK1 static void open_menu(void) {
     menu_open = 1;
     vram_upd[0] = NT_UPD_EOF; /* no door cell lands on the menu */
     ppu_off();
@@ -822,7 +1081,7 @@ static void open_menu(void) {
 
 /* A kind held since the menu was drawn, or the selection moved: queue the first slot that differs, then the marker
  * (blank the old, draw the new), one cell a frame. */
-static void redraw_menu(void) {
+BANK1 static void redraw_menu(void) {
     if (!menu_dirty) return;
     menu_wanted();
     for (uint8_t k = 0; k < MENU_SLOTS; k++) {
@@ -852,7 +1111,7 @@ static void redraw_menu(void) {
 /* While the menu is open: Start closes it (the room drawn again). S7, in a room with item actions: the d-pad moves
  * the marker over the entries and moving it IS the selection (left/up previous, right/down next, cyclic), Select
  * = next (packedStepper.js engineMenuMove); A and B do nothing. */
-static void menu_input(void) {
+BANK1 static void menu_input(void) {
     const uint8_t pad = pad_poll(0);
     const uint8_t pressed = pad & (uint8_t)~prev_pad;
     prev_pad = pad;
@@ -899,7 +1158,7 @@ static void grant(uint16_t item) {
 }
 
 /* engineArrive: refuses an id outside 1..entrance_count (returns 0). */
-static uint8_t engine_arrive(uint16_t entrance_id) {
+BANK1 static uint8_t engine_arrive(uint16_t entrance_id) {
     if (entrance_id < 1 || entrance_id > entrance_count) return 0;
     arrive(entrance_id);
     select_on_arrive(); /* S7: the selection stays if still an entry, else the first */
@@ -960,6 +1219,7 @@ static void handle_command(void) {
             if (st == RS_EXIT_PENDING) {
                 s_x = s_from_x;
                 s_y = s_from_y;
+                after_step(); /* v4: the stance changed (the tokens; a latch here was latched when it was stood on) */
                 pending_exit = 0;
                 set_state(RS_PLAYING);
                 mb_put_place();
@@ -977,8 +1237,16 @@ static void handle_command(void) {
  * 6.2 (host: EXIT_TAKEN + EXIT_PENDING; VANILLA: ARRIVE(vanilla_entrance)). */
 static void handle_input(void) {
     const uint8_t pad = pad_poll(0);
-    const uint8_t pressed = pad & (uint8_t)~prev_pad;
+    const uint8_t edge = pad & (uint8_t)~prev_pad;
     prev_pad = pad;
+    /* Q-S8-3 (⚖ the maintainer 2026-12-14 31a25dc5, "Hold and apply"): while a push's cells are redrawn, a press is
+     * held (with B as it was then) and applied once, on the first frame after the last cell */
+    if (push_hold) {
+        if (edge) { held_press |= edge; held_b = (uint8_t)(pad & PAD_B); }
+        return;
+    }
+    uint8_t pressed = edge, bdown = (uint8_t)(pad & PAD_B);
+    if (held_press) { pressed = (uint8_t)(held_press | edge); bdown = held_b; held_press = 0; }
     if (pressed & PAD_START) { open_menu(); return; } /* the pause menu (S6): no step this frame */
     uint8_t in;
     uint8_t dir = 0xFF;
@@ -995,7 +1263,7 @@ static void handle_input(void) {
         /* packedStepper.js enginePad (S7): Select picks the next usable action (not an input); B held + d-pad
          * turns; the d-pad moves; A uses the selected action */
         if (pressed & PAD_SELECT) { select_next(); return; }
-        if (dir != 0xFF) in = (pad & PAD_B) ? (uint8_t)(IN_TURN + dir) : dir;
+        if (dir != 0xFF) in = bdown ? (uint8_t)(IN_TURN + dir) : dir;
         else if (pressed & PAD_A) { in = pad_a(); if (in == 0xFF) return; }
         else return;
     }
@@ -1004,6 +1272,7 @@ static void handle_input(void) {
     n_inputs += 1;
     last_input = in;
     const uint8_t fx = s_x, fy = s_y;
+    pushed = 0;
     if (!step_packed(in)) {
         last_refused = 1; /* spec 10: a refused move is not a step */
         n_refusals += 1;
@@ -1014,6 +1283,8 @@ static void handle_input(void) {
     last_refused = 0;
     s_from_x = fx;
     s_from_y = fy;
+    after_step(); /* v4: latches, tokens, button looks */
+    if (pushed) push_hold = 1;
     mb_put32(MB_STEP, s_turn);
     mb_put_place();
     if (last_loc != 0) {
@@ -1048,7 +1319,7 @@ static void handle_input(void) {
 }
 
 /* ---- boot (spec 6.1 step 1) ---- */
-static uint8_t data_ok(void) {
+BANK1 static uint8_t data_ok(void) {
     if (D[0] != 'A' || D[1] != 'P' || D[2] != 'M' || D[3] != 'Z') { fail(ERR_NO_DATA); return 0; }
     if (D[4] != ENGINE_DATA_FORMAT_VERSION) { fail(ERR_BAD_FORMAT_VERSION); return 0; }
     room_count = rd16(0x06);
@@ -1078,6 +1349,18 @@ static uint8_t data_ok(void) {
     off_room_ext = rd16(0x34);
     for (uint8_t f = 0; f < 4; f++) look_facing[f] = D[0x36 + f];
     off_action_menu = rd16(0x3A);
+    {
+        const uint16_t bl = rd16(0x3C);
+        token_count = D[0x3E];
+        if (bl != 0) {
+            look_block_walk = D[bl];
+            look_block_struck = D[bl + 1];
+            look_button_up = D[bl + 2];
+            look_button_down = D[bl + 3];
+            off_room_blocks = bl + 4;
+            off_token_gates = off_room_blocks + room_count * ROOM_BLOCKS_BYTES;
+        }
+    }
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
     /* the art: 1..256 tiles; every fixed look a real id (gate/location looks are checked where
      * they are drawn: an id outside 1..look_count is never in packWorld's output) */
@@ -1088,7 +1371,7 @@ static uint8_t data_ok(void) {
     for (uint8_t f = 0; f < 4; f++) if (look_facing[f] > look_count) { fail(ERR_BAD_ART); return 0; }
     /* DIFFERS: ids are u16 in the data; v0.x holds counts in a 256-byte array and the
      * mirror's gate bits in 32 bytes, so it refuses worlds over 255 items / 256 gates. */
-    if (item_count > 255) { fail(ERR_TOO_MANY_ITEMS); return 0; }
+    if (item_count + token_count > 255) { fail(ERR_TOO_MANY_ITEMS); return 0; }
     if (gate_count > 256) { fail(ERR_TOO_MANY_GATES); return 0; }
     mb_off_ring = 64;
     mb_off_loc_checked = mb_off_ring + RING_SLOTS * 4;
@@ -1147,6 +1430,7 @@ int main(void) {
     vram_adr(NAMETABLE_C); /* the rows a 14-tall room's 8 px scroll brings in at the bottom (S7): blank */
     vram_fill(TILE_BLANK, 1024);
 
+    gates_dirty = 1;
     rom_state = RS_BOOTING;
     if (!data_ok()) {
         /* the error screen: every palette entry red, so the screen is red whatever CHR-RAM holds;
@@ -1203,7 +1487,7 @@ int main(void) {
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) redraw_menu();
-        else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) redraw_gates();
+        else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) { if (!redraw_cells()) redraw_gates(); }
         draw_sprites();
         mirror_update();
     }

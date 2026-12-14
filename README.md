@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.6 (S6).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.8 (S8).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -52,6 +52,19 @@ backdrop are the same byte), so it needs no data of its own. While it is open th
 ring still applies (a kind newly held appears, one slot a frame through the vblank buffer), and ARRIVE / PARK
 close it first and then run as before. Closing draws the room again.
 
+**v0.8 (S8, APMZ v4): blocks, sinks and buttons** (⚖ the maintainer 2026-12-14 31a25dc5). Walking into a walk
+block pushes it one cell; a struck block moves when a use's footprint covers it (the way the player faces); a block
+pushed onto a sink cell is gone. A button derives its token (an id above `item_count` in the inventory, never an AP
+item) while the player or a block stands on it, or, a latch, from its first press for the rest of the visit; a gate
+whose rule names a token is evaluated by the ROM in both gate modes (the data's token-gate bitset). All of it lasts
+one visit: ARRIVE lays the room again. Looks: a block, a struck block, a button up and down (the data's four block
+looks); a sunk block leaves the cell's own look. A push's cells are redrawn one a frame, and a press made meanwhile
+is held and applied once, on the first frame after the last cell (debug mirror `push_hold`). The per-visit state
+lives in PRG-RAM (`layout.json` → `state`, with the door redraw's tables, moved out of internal RAM), and the debug
+mirror reports `blocks` and `latched`. Code that does not fit the fixed 16 KiB is in PRG bank 1 ($A000), mapped once
+at boot and never switched (`BANK1` in `src/engine.c`). The worst case measured (a 15 × 14 room with 16 blocks, three
+buttons and a latch) has 24 % of a frame free.
+
 ## Files
 
 | Path | What |
@@ -60,7 +73,7 @@ close it first and then run as before. Closing draws the room again.
 | `tools/gen-layout.mjs` | `layout.json` → `build/layout.h` (C) + `build/layout.ld` (linker). |
 | `tools/emit-layout.mjs` | `build/engine.layout.json` = `layout.json` + the measured build (file offsets, PRG use, SHA-256). Checks the holes are empty and where the layout says. |
 | `src/engine.c` | The engine. Its step, gate check, interpreter and main loop (ring, checks, exits, vanilla, goal) are transcribed from the executable spec (below); every difference is marked `DIFFERS:`. |
-| `link/engine.ld` | 32 KiB MMC3 PRG: bank 0 = data slot ($8000), bank 1 unused, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
+| `link/engine.ld` | 32 KiB MMC3 PRG: bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
 | `harness/diff.mjs` | The differential: jsnes runs the ROM, the oracle's `packedStepper.js` runs the same bytes; the debug mirror must equal it after every step. The inventory goes in through the item ring; exits raise EXIT_PENDING and are answered with ARRIVE. The fuller differential (sphere walks, random grants, PARK/STAY, vanilla) is Archipelago-CC's `scripts/nesrom/`. |
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |

@@ -1,6 +1,7 @@
 /* ap-nes-maze-engine: MMC3, 32 KiB PRG laid out as fixed holes (layout.json).
  *   PRG bank 0  $8000-$9FFF  data slot (APMZ v1 bytes, written by the converter; empty here)
- *   PRG bank 1  $A000-$BFFF  unused (zero)
+ *   PRG bank 1  $A000-$BFFF  code too (0.8.0, S8): functions marked BANK1 (section .prg_bank1). R7 = 1 is set once at
+ *                            boot (mmc3_init, before any of them runs) and never changed, so it is as fixed as $C000
  *   PRG bank 2  $C000-$C03F  AP header slot (64 bytes, zero here; spec 2)
  *               $C040-$DFFF  } code + rodata (the fixed 16 KiB: never banked in PRG mode 0)
  *   PRG bank 3  $E000-$FFFF  }
@@ -25,6 +26,7 @@ SECTIONS {
   .data_slot_fill   : { BYTE(0) } >data_slot_rom
   .header_slot_fill : { BYTE(0) } >header_slot_rom
   .prg_rom_fixed : { *(.prg_rom_fixed .prg_rom_fixed.*) } >prg_rom_fixed
+  .prg_bank1 : { *(.prg_bank1 .prg_bank1.*) } >prg_bank1
 }
 INCLUDE dpcm.ld
 INCLUDE _reset.ld
