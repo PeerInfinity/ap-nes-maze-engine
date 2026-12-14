@@ -21,8 +21,15 @@
  *
  * v0.6 (S6): the HUD strip is gone; Start opens a pause menu that shows every held item kind (layout.json "menu").
  *
- * STUBBED in v0.4 (layout.json "features_stubbed"): facing (always 0) and persist (no
- * persist bits in the data).
+ * v0.7 (S7, APMZ v3): ITEM ACTIONS. A room with item actions gives the player a facing (the mailbox's facing byte;
+ * 0xFF in a room without), TURN (B held + d-pad) and USE (A: the selected action; Select picks the next usable one):
+ * a use breaks the room's rocks its footprint strikes through their cells, or that it strikes from this stance
+ * (packedStepper.js usePacked). A broken rock is open and drawn as the cell beneath (the door repaint path). Facing
+ * and the broken rocks are per visit: ARRIVE resets them. A refused move still turns the player (the maze's
+ * facingAfterBump). A 14-cell-tall room is drawn at the usual origin with an 8 px vertical scroll (and its sprites
+ * 8 px higher), so all of it shows inside the TV crop.
+ *
+ * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
 #include <stdint.h>
 #include <neslib.h>
@@ -41,6 +48,10 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define KIND_GATE 1
 #define KIND_LOCATION 2
 #define KIND_EXIT 3
+#define KIND_ROCK 4
+#define ROOM_EXT_BYTES 6
+#define ACTION_ENTRY_BYTES 5
+#define NO_FACING 0xFF
 
 #define OP_END 0x00
 #define OP_HAS 0x01
@@ -67,6 +78,10 @@ static uint16_t off_rooms, off_entrances, off_gates, off_bytecode;
 /* the art (v2 header 0x20..0x31) */
 static uint16_t off_palettes, off_metatiles, off_chr, chr_tiles, off_item_looks, off_loc_looks;
 static uint8_t look_count, look_floor, look_wall, look_exit, look_entrance, look_player;
+/* v3 (S7): the item actions */
+static uint8_t action_names;     /* header 0x32: the world's distinct action ids; 0 = no item actions anywhere */
+static uint16_t off_room_ext;    /* header 0x34 */
+static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S W (0 = look_player) */
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
@@ -74,6 +89,13 @@ static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 static uint16_t s_room;
 static uint8_t s_x, s_y;
 static uint8_t s_from_x, s_from_y;
+static uint8_t s_facing = NO_FACING; /* 0 N .. 3 W, NO_FACING in a room without item actions */
+static uint8_t s_broken[4];          /* bit i = the room's rock i, broken this visit */
+static uint8_t sel_action;           /* the selected action's name index (pad layer), 0 = none; kept across rooms */
+/* the current room's item-action record (ROOM_EXT, read at ARRIVE) */
+static uint8_t r_n_actions;
+static uint16_t r_off_actions, r_off_rocks;
+static uint8_t r_n_rocks;
 static uint32_t s_turn;
 static uint8_t inv[256]; /* counts[itemId], index 0 unused */
 static uint8_t rom_state;
@@ -163,6 +185,77 @@ static uint16_t room_entry(uint16_t room) { return off_rooms + (uint16_t)(room -
 static const int8_t DX[4] = {0, 1, 0, -1};
 static const int8_t DY[4] = {-1, 0, 1, 0};
 
+static uint8_t broken_bit(uint8_t i) { return (s_broken[i >> 3] >> (i & 7)) & 1; }
+
+/* packedStepper.js rockBrokenAt: the cell carries a ROCK entry whose rock is broken (this visit). A cell bitset
+ * (broken_cells), rebuilt in one overlay pass when a strike breaks something and cleared at ARRIVE: the door redraw
+ * and the gate pass ask it for every gate, and an overlay walk per ask overran the frame (measured, S7). */
+static uint8_t broken_cells[32];
+static uint16_t rock_off[32]; /* the room's rock list entries (ARRIVE) */
+#define CELL_BIT(set, c) (((set)[(c) >> 3] >> ((c) & 7)) & 1)
+static uint8_t rock_broken_at(uint16_t ov, uint8_t n, uint8_t cell) {
+    (void)ov; (void)n;
+    return CELL_BIT(broken_cells, cell);
+}
+static void rebuild_broken_cells(uint16_t ov, uint8_t n) {
+    for (uint8_t b = 0; b < 32; b++) broken_cells[b] = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o + 1] == KIND_ROCK && D[o + 2] < 32 && broken_bit(D[o + 2])) broken_cells[D[o] >> 3] |= (uint8_t)(1 << (D[o] & 7));
+    }
+}
+
+/* the room's action k (k < r_n_actions) */
+static uint16_t action_entry(uint8_t k) { return r_off_actions + (uint16_t)k * ACTION_ENTRY_BYTES; }
+static uint8_t action_usable(uint8_t k) { return eval_bytecode(rd16(action_entry(k) + 1)); }
+
+/* packedStepper.js usePacked: USE of the room's action k. Returns 1 accepted (s_broken updated), 0 refused. */
+static uint8_t use_packed(uint8_t k) {
+    if (s_facing == NO_FACING || k >= r_n_actions) return 0;
+    if (!action_usable(k)) return 0;
+    const uint16_t re = room_entry(s_room);
+    const uint8_t width = D[re], height = D[re + 1];
+    const uint16_t ov = rd16(re + 6);
+    const uint8_t n = D[ov];
+    /* the footprint for this facing (N, E, S, W lists: u8 count, then s8 dx, s8 dy pairs) as a cell bitset */
+    uint8_t fp[32];
+    for (uint8_t b = 0; b < 32; b++) fp[b] = 0;
+    uint16_t p = rd16(action_entry(k) + 3);
+    for (uint8_t f = 0; f < s_facing; f++) p += 1 + (uint16_t)D[p] * 2;
+    const uint8_t m = D[p];
+    p += 1;
+    for (uint8_t j = 0; j < m; j++, p += 2) {
+        const int16_t cx = (int16_t)s_x + (int8_t)D[p];
+        const int16_t cy = (int16_t)s_y + (int8_t)D[p + 1];
+        if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
+        const uint8_t cell = (uint8_t)(cy * width + cx);
+        fp[cell >> 3] |= (uint8_t)(1 << (cell & 7));
+    }
+    uint8_t broke = 0;
+    /* one overlay pass: a ROCK entry under the footprint breaks its rock when the rock lets action k through */
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o + 1] != KIND_ROCK || !CELL_BIT(fp, D[o])) continue;
+        const uint8_t r = D[o + 2];
+        if (r >= r_n_rocks || broken_bit(r)) continue;
+        /* the rock list entry: u8 at_cell, u8 through_mask, u8 n_stances, n_stances x (cell, facing, k) */
+        if ((D[rock_off[r] + 1] >> k) & 1) { s_broken[r >> 3] |= (uint8_t)(1 << (r & 7)); broke = 1; }
+    }
+    /* a stance strike: this rock breaks when action k is used from this cell facing this way */
+    const uint8_t here = (uint8_t)(s_y * width + s_x);
+    for (uint8_t r = 0; r < r_n_rocks; r++) {
+        if (broken_bit(r)) continue;
+        const uint16_t q = rock_off[r];
+        const uint8_t ns = D[q + 2];
+        for (uint8_t j = 0; j < ns; j++) {
+            const uint16_t st = q + 3 + (uint16_t)j * 3;
+            if (D[st] == here && D[st + 1] == s_facing && D[st + 2] == k) { s_broken[r >> 3] |= (uint8_t)(1 << (r & 7)); broke = 1; break; }
+        }
+    }
+    if (broke) rebuild_broken_cells(ov, n); /* redraw_gates sees the rock open (no gate rule re-evaluated) */
+    return 1;
+}
+
 /* ---- packedStepper.js stepPacked, transcribed. Returns 1 accepted, 0 refused. ---- */
 static uint8_t step_packed(uint8_t input) {
     last_loc = 0;
@@ -170,6 +263,17 @@ static uint8_t step_packed(uint8_t input) {
     last_exit = 0;
     last_exit_entrance = 0;
     if (input == IN_WAIT) {
+        s_turn += 1;
+        return 1;
+    }
+    if (input >= IN_TURN && input < IN_TURN + 4) {
+        if (s_facing == NO_FACING) return 0;
+        s_facing = input - IN_TURN;
+        s_turn += 1;
+        return 1;
+    }
+    if (input >= IN_USE && input < IN_USE + 8) {
+        if (!use_packed(input - IN_USE)) return 0;
         s_turn += 1;
         return 1;
     }
@@ -189,7 +293,7 @@ static uint8_t step_packed(uint8_t input) {
         if (D[o] != cell) continue;
         const uint8_t kind = D[o + 1];
         if (kind == KIND_GATE) {
-            if (!gate_open(rd16(o + 2))) return 0;
+            if (!gate_open(rd16(o + 2)) && !rock_broken_at(ov, n, cell)) return 0;
         } else if (kind == KIND_LOCATION) {
             loc = rd16(o + 2);
             loc_item = rd16(o + 4);
@@ -201,6 +305,7 @@ static uint8_t step_packed(uint8_t input) {
     s_x = (uint8_t)nx;
     s_y = (uint8_t)ny;
     s_turn += 1;
+    if (s_facing != NO_FACING) s_facing = input;
     last_loc = loc;
     last_loc_item = loc_item;
     last_exit = exit;
@@ -214,6 +319,25 @@ static void arrive(uint16_t entrance_id) {
     s_room = rd16(e);
     s_x = D[e + 2];
     s_y = D[e + 3];
+    /* v3: a fresh visit: the room's start facing, nothing broken */
+    for (uint8_t b = 0; b < 4; b++) s_broken[b] = 0;
+    s_facing = NO_FACING;
+    r_n_actions = 0;
+    r_off_actions = 0;
+    r_off_rocks = 0;
+    r_n_rocks = 0;
+    if (action_names != 0 && off_room_ext != 0) {
+        const uint16_t x = off_room_ext + (uint16_t)(s_room - 1) * ROOM_EXT_BYTES;
+        s_facing = D[x];
+        r_n_actions = D[x + 1];
+        r_off_actions = rd16(x + 2);
+        r_off_rocks = rd16(x + 4);
+        r_n_rocks = r_off_rocks ? D[r_off_rocks] : 0;
+        if (r_n_rocks > 32) r_n_rocks = 32; /* packWorld refuses more (MAX_ROOM_ROCKS) */
+        uint16_t q = r_off_rocks + 1;
+        for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += 3 + (uint16_t)D[q + 2] * 3; }
+    }
+    for (uint8_t b = 0; b < 32; b++) broken_cells[b] = 0;
 }
 
 /* ---- mailbox helpers ---- */
@@ -231,6 +355,7 @@ static void mb_put_place(void) {
     mb_put16(MB_REGION_ID, s_room);
     MB[MB_PLAYER_X] = s_x;
     MB[MB_PLAYER_Y] = s_y;
+    MB[MB_FACING] = s_facing; /* spec 5 0x28 (S7): 0 N .. 3 W; 0xFF in a room without item actions */
 }
 
 static void set_state(uint8_t st) {
@@ -323,6 +448,10 @@ static void mirror_update(void) {
     dbg_put16(DBG_RING_UNKNOWN, n_ring_unknown);
     DBG[DBG_VANILLA] = vanilla;
     DBG[DBG_MENU_OPEN] = menu_open;
+    DBG[DBG_FACING] = s_facing;
+    DBG[DBG_SEL_ACTION] = sel_action;
+    for (uint8_t b = 0; b < 4; b++) DBG[DBG_BROKEN + b] = s_broken[b];
+    DBG[DBG_ROOM_ACTIONS] = r_n_actions;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -330,6 +459,10 @@ static void mirror_update(void) {
  * cell sits at tile (ROOM_OX, ROOM_OY), so every cell is exactly one attribute quadrant. ---- */
 #define ROOM_OX 2
 #define ROOM_OY 2
+/* S7: a 14-tall room (rows 2..29) is scrolled up 8 px so it shows at screen rows 1..28, inside the TV crop; the cells
+ * stay on even tile rows (one attribute quadrant each). Its sprites move up 8 px with it. Every other room: 0. */
+#define TALL_ROOM_HEIGHT 14
+static uint8_t room_scroll_y;
 #define TILE_BLANK 0 /* chr.js: tile 0 is always blank (colour 0 = the backdrop) */
 static const uint8_t PAL_BOOT[16] = {0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F};
 static const uint8_t PAL_ERR[16] = {0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06};
@@ -349,7 +482,7 @@ static uint8_t cell_look(uint16_t re, uint16_t ov, uint8_t n, uint8_t cell) {
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
         if (D[o] != cell) continue;
-        if (D[o + 1] == KIND_GATE && D[o + 4] != 0 && !gate_open(rd16(o + 2))) return D[o + 4];
+        if (D[o + 1] == KIND_GATE && D[o + 4] != 0 && !gate_open(rd16(o + 2)) && !rock_broken_at(ov, n, cell)) return D[o + 4];
         if (D[o + 1] == KIND_EXIT) exit = 1;
     }
     if (exit) return look_exit;
@@ -395,6 +528,8 @@ static void draw_room(void) {
     const uint8_t width = D[re], height = D[re + 1];
     const uint16_t ov = rd16(re + 6);
     const uint8_t n = D[ov];
+    room_scroll_y = height == TALL_ROOM_HEIGHT ? 8 : 0;
+    scroll(0, room_scroll_y); /* neslib's NMI writes it after every vblank update */
     for (uint8_t cy = 0; cy < height && ROOM_OY + cy * 2 + 1 < 30; cy++) {
         uint8_t w = 0;
         for (uint8_t cx = 0; cx < width && ROOM_OX + cx * 2 + 1 < 32; cx++) {
@@ -418,7 +553,7 @@ static void draw_room(void) {
     vram_write(attr_buf, 64);
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-        gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? gate_open(rd16(o + 2)) : 0;
+        gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? (gate_open(rd16(o + 2)) || rock_broken_at(ov, n, D[o])) : 0;
     }
     room_sprites_init();
     ppu_on_all();
@@ -468,7 +603,7 @@ static void redraw_gates(void) {
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
         if (D[o + 1] != KIND_GATE || D[o + 4] == 0) continue;
-        const uint8_t open = room_gate_open[i];
+        const uint8_t open = room_gate_open[i] || rock_broken_at(ov, n, D[o]); /* O(1): broken_cells */
         if (open == gate_drawn[i]) continue;
         gate_drawn[i] = open;
         const uint8_t cell = D[o];
@@ -513,7 +648,7 @@ static void room_sprites_init(void) {
         const uint8_t cell = D[o];
         rl_loc[rl_n] = loc;
         rl_x[rl_n] = (uint8_t)((ROOM_OX + (cell % width) * 2) * 8);
-        rl_y[rl_n] = (uint8_t)((ROOM_OY + (cell / width) * 2) * 8 - 1);
+        rl_y[rl_n] = (uint8_t)((ROOM_OY + (cell / width) * 2) * 8 - 1 - room_scroll_y);
         rl_look[rl_n] = look;
         rl_n += 1;
     }
@@ -558,6 +693,7 @@ static void open_menu(void) {
     menu_open = 1;
     vram_upd[0] = NT_UPD_EOF; /* no door cell lands on the menu */
     ppu_off();
+    scroll(0, 0); /* the menu is never scrolled; closing it (draw_room) sets the room's scroll again */
     vram_adr(NAMETABLE_A);
     vram_fill(TILE_BLANK, 960);
     for (uint8_t i = 0; i < 64; i++) attr_buf[i] = 0;
@@ -620,7 +756,9 @@ static void draw_sprites(void) {
     oam_clear();
     if (menu_open || menu_stale) return;
     if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
-    put_sprite_look((uint8_t)((ROOM_OX + s_x * 2) * 8), (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1), look_player);
+    uint8_t player = look_player;
+    if (s_facing < 4 && look_facing[s_facing] != 0) player = look_facing[s_facing];
+    put_sprite_look((uint8_t)((ROOM_OX + s_x * 2) * 8), (uint8_t)((ROOM_OY + s_y * 2) * 8 - 1 - room_scroll_y), player);
     for (uint8_t i = 0; i < rl_n; i++) {
         if (!loc_done(rl_loc[i])) put_sprite_look(rl_x[i], rl_y[i], rl_look[i]);
     }
@@ -717,6 +855,28 @@ static void handle_command(void) {
     MB[MB_CMD_ACK] = seq;
 }
 
+/* packedStepper.js engineSelectNext / enginePadA (the S7 pad layer) */
+static int16_t room_action_index(uint8_t name) {
+    for (uint8_t k = 0; k < r_n_actions; k++) if (D[action_entry(k)] == name) return k;
+    return -1;
+}
+static void select_next(void) {
+    for (uint8_t i = 1; i <= action_names; i++) {
+        const uint8_t cand = (uint8_t)(((uint16_t)sel_action + i - 1) % action_names + 1);
+        const int16_t k = room_action_index(cand);
+        if (k >= 0 && action_usable((uint8_t)k)) { sel_action = cand; return; }
+    }
+}
+static uint8_t pad_a(void) {
+    int16_t k = sel_action == 0 ? -1 : room_action_index(sel_action);
+    if (k < 0) {
+        for (k = 0; k < r_n_actions; k++) if (action_usable((uint8_t)k)) break;
+        if (k == r_n_actions) return 0xFF;
+        sel_action = D[action_entry((uint8_t)k)];
+    }
+    return (uint8_t)(IN_USE + k);
+}
+
 /* engineInput: stepPacked, then 6.4 (loc_checked; VANILLA grants the vanilla item), then
  * 6.2 (host: EXIT_TAKEN + EXIT_PENDING; VANILLA: ARRIVE(vanilla_entrance)). */
 static void handle_input(void) {
@@ -725,12 +885,24 @@ static void handle_input(void) {
     prev_pad = pad;
     if (pressed & PAD_START) { open_menu(); return; } /* the pause menu (S6): no step this frame */
     uint8_t in;
-    if (pressed & PAD_UP) in = IN_N;
-    else if (pressed & PAD_RIGHT) in = IN_E;
-    else if (pressed & PAD_DOWN) in = IN_S;
-    else if (pressed & PAD_LEFT) in = IN_W;
-    else if (pressed & PAD_A) in = IN_WAIT;
-    else return;
+    uint8_t dir = 0xFF;
+    if (pressed & PAD_UP) dir = IN_N;
+    else if (pressed & PAD_RIGHT) dir = IN_E;
+    else if (pressed & PAD_DOWN) dir = IN_S;
+    else if (pressed & PAD_LEFT) dir = IN_W;
+    if (s_facing == NO_FACING) {
+        /* a room without item actions: 0.6.0's mapping */
+        if (dir != 0xFF) in = dir;
+        else if (pressed & PAD_A) in = IN_WAIT;
+        else return;
+    } else {
+        /* packedStepper.js enginePad (S7): Select picks the next usable action (not an input); B held + d-pad
+         * turns; the d-pad moves; A uses the selected action */
+        if (pressed & PAD_SELECT) { select_next(); return; }
+        if (dir != 0xFF) in = (pad & PAD_B) ? (uint8_t)(IN_TURN + dir) : dir;
+        else if (pressed & PAD_A) { in = pad_a(); if (in == 0xFF) return; }
+        else return;
+    }
     /* spec 4: gate_mode is read at every step; spec 8: VANILLA is ROM_RULES */
     gate_mode = vanilla ? GATE_MODE_ROM_RULES : MB[MB_GATE_MODE];
     n_inputs += 1;
@@ -739,6 +911,8 @@ static void handle_input(void) {
     if (!step_packed(in)) {
         last_refused = 1; /* spec 10: a refused move is not a step */
         n_refusals += 1;
+        /* the maze's facingAfterBump: a refused move still turns a player who has a facing */
+        if (in <= IN_W && s_facing != NO_FACING) { s_facing = in; MB[MB_FACING] = s_facing; }
         return;
     }
     last_refused = 0;
@@ -804,6 +978,9 @@ static uint8_t data_ok(void) {
     look_exit = D[0x2F];
     look_entrance = D[0x30];
     look_player = D[0x31];
+    action_names = D[0x32];
+    off_room_ext = rd16(0x34);
+    for (uint8_t f = 0; f < 4; f++) look_facing[f] = D[0x36 + f];
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
     /* the art: 1..256 tiles; every fixed look a real id (gate/location looks are checked where
      * they are drawn: an id outside 1..look_count is never in packWorld's output) */
@@ -811,6 +988,7 @@ static uint8_t data_ok(void) {
     if (look_floor == 0 || look_floor > look_count || look_wall == 0 || look_wall > look_count ||
         look_exit == 0 || look_exit > look_count || look_entrance == 0 || look_entrance > look_count ||
         look_player == 0 || look_player > look_count) { fail(ERR_BAD_ART); return 0; }
+    for (uint8_t f = 0; f < 4; f++) if (look_facing[f] > look_count) { fail(ERR_BAD_ART); return 0; }
     /* DIFFERS: ids are u16 in the data; v0.x holds counts in a 256-byte array and the
      * mirror's gate bits in 32 bytes, so it refuses worlds over 255 items / 256 gates. */
     if (item_count > 255) { fail(ERR_TOO_MANY_ITEMS); return 0; }
@@ -868,6 +1046,8 @@ int main(void) {
     bank_bg(0);
     bank_spr(0);
     vram_adr(NAMETABLE_A);
+    vram_fill(TILE_BLANK, 1024);
+    vram_adr(NAMETABLE_C); /* the rows a 14-tall room's 8 px scroll brings in at the bottom (S7): blank */
     vram_fill(TILE_BLANK, 1024);
 
     rom_state = RS_BOOTING;
