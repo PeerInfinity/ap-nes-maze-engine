@@ -196,10 +196,9 @@ static uint8_t broken_bit(uint8_t i) { return (s_broken[i >> 3] >> (i & 7)) & 1;
 static uint8_t broken_cells[32];
 static uint16_t rock_off[32]; /* the room's rock list entries (ARRIVE) */
 #define CELL_BIT(set, c) (((set)[(c) >> 3] >> ((c) & 7)) & 1)
-static uint8_t rock_broken_at(uint16_t ov, uint8_t n, uint8_t cell) {
-    (void)ov; (void)n;
-    return CELL_BIT(broken_cells, cell);
-}
+/* A macro, guarded on the room having rocks: the door redraw asks it for every gate every frame, and as a call it cost
+ * topdown AP_1's burst frame ~1,000 cycles in a room without rocks (measured, S7). */
+#define rock_broken_at(ov, n, cell) (r_n_rocks != 0 && CELL_BIT(broken_cells, (cell)))
 static void rebuild_broken_cells(uint16_t ov, uint8_t n) {
     for (uint8_t b = 0; b < 32; b++) broken_cells[b] = 0;
     for (uint8_t i = 0; i < n; i++) {
