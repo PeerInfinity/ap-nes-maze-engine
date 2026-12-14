@@ -61,6 +61,7 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define KIND_LOCATION 2
 #define KIND_EXIT 3
 #define KIND_ROCK 4
+#define KIND_ENTRY 5 /* v5 (S9): an entry gate: arg = gate id (0 = no entry at all), arg2 = the moves it stands on (bit d) */
 #define ROOM_EXT_BYTES 6
 #define ACTION_ENTRY_BYTES 5
 #define NO_FACING 0xFF
@@ -120,6 +121,15 @@ static uint8_t dirty_n;      /* cells marked in ST_DIRTY */
 static uint8_t push_hold;    /* 1 while a push's cells are being redrawn: a press is held (Q-S8-3) */
 static uint8_t held_press, held_b;
 static uint8_t btn_down[4];  /* bit i = button i drawn down */
+/* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
+ * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
+ * to and the exit the same step landed on (raised once the crossing is answered). */
+static uint16_t off_shared;
+static uint16_t r_off_members, r_off_owner;
+static uint16_t pending_cross, exit_after_cross, exit_after_cross_entrance;
+static uint16_t loc_after_cross; /* v5: the location a crossing step landed on, checked when the crossing is answered */
+static void take_exit(uint16_t exit, uint16_t entrance);
+static void check_loc(uint16_t loc);
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
@@ -286,7 +296,8 @@ static void after_step(void) {
         for (uint8_t i = 0; !pressed && i < r_n_blocks; i++) if (ST[ST_BLOCKS + i] == cell) pressed = 1;
         if (pressed) {
             down[byte] |= bit;
-            if (D[e + 2] & BUTTON_LATCH) ST[ST_LATCHED + byte] |= bit;
+            /* v5: a latch whose event item is carried is down already and never recorded (the maze's noteLatches) */
+            if ((D[e + 2] & BUTTON_LATCH) && !(D[e + 3] != 0 && inv[D[e + 3]] != 0)) ST[ST_LATCHED + byte] |= bit;
         } else if ((D[e + 2] & BUTTON_LATCH) && ((ST[ST_LATCHED + byte] & bit) || (D[e + 3] != 0 && inv[D[e + 3]] != 0))) {
             down[byte] |= bit;
         }
@@ -318,7 +329,15 @@ static void clear_tokens(void) {
 /* any gate on the cell shut (not open, no broken rock opening it) */
 static uint8_t cell_shut(uint16_t ov, uint8_t n, uint8_t cell);
 /* may a block move onto (x, y): on the grid, floor or a sink, no block, not the player, no shut gate unless it sinks */
-static uint8_t block_may_enter(uint16_t re, uint16_t ov, uint8_t n, int16_t x, int16_t y) {
+/* v5: an ENTRY entry on the cell names the move dir (open or not: a pushed block carries nothing) */
+__attribute__((noinline)) static uint8_t entry_on(uint16_t ov, uint8_t n, uint8_t cell, uint8_t dir) {
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
+        if (D[o] == cell && D[o + 1] == KIND_ENTRY && (D[o + 4] & BIT8[dir])) return 1;
+    }
+    return 0;
+}
+__attribute__((noinline)) static uint8_t block_may_enter(uint16_t re, uint16_t ov, uint8_t n, int16_t x, int16_t y, uint8_t dir) {
     const uint8_t width = D[re], height = D[re + 1];
     if (x < 0 || y < 0 || x >= width || y >= height) return 0;
     const uint8_t c = (uint8_t)(y * width + x);
@@ -326,7 +345,8 @@ static uint8_t block_may_enter(uint16_t re, uint16_t ov, uint8_t n, int16_t x, i
     if (is_wall(re, c) && !sink) return 0;
     if (block_at(c) != NO_CELL) return 0;
     if (s_x == x && s_y == y) return 0;
-    return sink || !cell_shut(ov, n, c);
+    if (!sink && cell_shut(ov, n, c)) return 0;
+    return !entry_on(ov, n, c, dir);
 }
 /* block i to cell c, or gone into a sink; both cells redrawn (a sink's own look does not change) */
 static uint8_t pushed;
@@ -376,7 +396,7 @@ BANK1 static uint8_t use_packed(uint8_t k) {
             const uint8_t i = block_at(fc[j]);
             if (i == NO_CELL || !((D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES + 2] >> k) & 1)) continue;
             const int16_t tx = (int16_t)(fc[j] % width) + DX[s_facing], ty = (int16_t)(fc[j] / width) + DY[s_facing];
-            if (!block_may_enter(re, ov, n, tx, ty)) continue;
+            if (!block_may_enter(re, ov, n, tx, ty, s_facing)) continue;
             move_block(i, (uint8_t)(ty * width + tx));
         }
     }
@@ -463,6 +483,9 @@ static uint8_t step_packed(uint8_t input) {
         } else if (kind == KIND_EXIT) {
             exit = rd16(o + 2);
             exit_entrance = rd16(o + 4);
+        } else if (kind == KIND_ENTRY) {
+            /* v5: the maze's shutEntryAt (gate 0 = no entry that way) */
+            if ((D[o + 4] & BIT8[input]) && (rd16(o + 2) == 0 || !gate_open(rd16(o + 2)))) return 0;
         }
     }
     /* v4: a block on the target is pushed on, or the move is refused */
@@ -476,6 +499,7 @@ static uint8_t step_packed(uint8_t input) {
         if (is_wall(re, beyond) && !sink) return 0;
         if (block_at(beyond) != NO_CELL) return 0;
         if (!sink && cell_shut(ov, n, beyond)) return 0;
+        if (entry_on(ov, n, beyond, input)) return 0; /* v5: the maze's hasEntryGate */
         move_block(b, beyond);
     }
     s_x = (uint8_t)nx;
@@ -496,6 +520,20 @@ static uint8_t cell_shut(uint16_t ov, uint8_t n, uint8_t cell) {
         if (!gate_open(rd16(o + 2)) && !rock_broken_at(ov, n, cell)) return 1;
     }
     return 0;
+}
+
+/* v5: the arriving room's shared world, if any; nothing crossing (fixed PRG: bank 1 is full) */
+__attribute__((noinline)) static void arrive_world(void) {
+    r_off_members = r_off_owner = 0;
+    pending_cross = exit_after_cross = loc_after_cross = 0;
+    if (off_shared != 0) {
+        const uint8_t w = D[off_shared + s_room - 1];
+        if (w != 0) {
+            const uint16_t o = rd16(off_shared + room_count + 1 + (uint16_t)(w - 1) * 2);
+            r_off_members = o + 1;
+            r_off_owner = o + 1 + (uint16_t)D[o] * 2;
+        }
+    }
 }
 
 /* ---- packedStepper.js arrive, transcribed (turn is kept) ---- */
@@ -539,6 +577,7 @@ BANK1 static void arrive(uint16_t entrance_id) {
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) ST[ST_BLOCKS + i] = i < r_n_blocks ? D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES] : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
     r_width = D[room_entry(s_room)];
+    arrive_world();
     after_step(); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
     if (token_count != 0 && r_n_buttons == 0) clear_tokens(); /* a room without buttons holds no token */
     for (uint8_t i = 0; i < 32; i++) ST[ST_DIRTY + i] = 0;
@@ -580,6 +619,46 @@ static uint8_t room_gates_n; /* gate entries on the current room's overlay */
 static uint16_t gates_room;
 static uint8_t gates_mode;
 static uint8_t gates_host[32]; /* the HOST_GATES bits the answers were computed from */
+/* v5 (S9, measured): a Seedling room carries one gate on many cells (L57: 95 gate entries, 4 gates), and a grant
+ * evaluated the rule once per ENTRY: 1 to 3 frames over in L3/L15/L44/L57/L58/L73/L98. Now a room's gate entries are
+ * indexed once, when the room is new to the gates (gate_ent: the entry indexes; ent_g: each one's gate id - 1;
+ * dist_g: the room's distinct gates), and a pass evaluates each distinct gate once (gate_val) and fills the entries
+ * from it. gate_bits is the debug mirror's gate bits (the room's open gates by id), copied by mirror_update. All in
+ * PRG-RAM (layout.json "state"). */
+#define gate_seen (ST + 0x240)
+#define gate_val (ST + 0x260)
+#define gate_bits (ST + 0x280)
+#define gate_ent (ST + 0x2A0)
+#define ent_g (ST + 0x3A0)
+#define dist_g (ST + 0x4A0)
+static uint8_t room_dist_n;
+static void index_room_gates(void) {
+    const uint16_t ov = rd16(room_entry(s_room) + 6);
+    const uint8_t n = D[ov];
+    const uint8_t *e = &D[ov + 1];
+    uint8_t ng = 0, nd = 0;
+    for (uint8_t i = 0; i < 32; i++) gate_seen[i] = 0;
+    for (uint8_t i = 0; i < n; i++, e += OVERLAY_ENTRY_BYTES) {
+        room_gate_open[i] = 0;
+        if (e[1] != KIND_GATE) continue;
+        const uint16_t id = (uint16_t)e[2] | ((uint16_t)e[3] << 8);
+        if (id < 1 || id > gate_count) continue;
+        const uint8_t g = (uint8_t)(id - 1), b = g >> 3, m = BIT8[g & 7];
+        gate_ent[ng] = i;
+        ent_g[ng] = g;
+        ng += 1;
+        if (!(gate_seen[b] & m)) { gate_seen[b] |= m; dist_g[nd++] = g; }
+    }
+    room_dist_n = nd;
+    room_gates_n = ng;
+}
+/* the entries' answers from gate_val */
+static void fill_room_gates(void) {
+    for (uint8_t k = 0; k < room_gates_n; k++) {
+        const uint8_t g = ent_g[k];
+        room_gate_open[gate_ent[k]] = (gate_val[g >> 3] & BIT8[g & 7]) != 0;
+    }
+}
 static void eval_room_gates(void) {
     if (s_room == 0 || engine_error) { room_gates_n = 0; gates_dirty = 1; return; }
     uint8_t dirty = gates_dirty || gates_room != s_room || gates_mode != gate_mode;
@@ -590,33 +669,32 @@ static void eval_room_gates(void) {
             if (b != gates_host[i]) { gates_host[i] = b; dirty = 1; }
         }
     }
-    const uint16_t ov = rd16(room_entry(s_room) + 6);
-    const uint8_t n = D[ov];
     if (!dirty) {
         /* v4: only the tokens changed: only the gates naming a token are evaluated again */
         if (!tokens_dirty) return;
         tokens_dirty = 0;
-        uint16_t o = ov + 1;
-        for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
-            if (D[o + 1] != KIND_GATE) continue;
-            const uint16_t id = rd16(o + 2);
-            if (id >= 1 && id <= gate_count && is_token_gate(id)) room_gate_open[i] = gate_open(id);
+        uint8_t any = 0;
+        for (uint8_t d = 0; d < room_dist_n; d++) {
+            const uint8_t g = dist_g[d], b = g >> 3, m = BIT8[g & 7];
+            if (!is_token_gate((uint16_t)g + 1)) continue;
+            any = 1;
+            if (gate_open((uint16_t)g + 1)) { gate_val[b] |= m; gate_bits[b] |= m; }
+            else { gate_val[b] &= (uint8_t)~m; gate_bits[b] &= (uint8_t)~m; }
         }
+        if (any) fill_room_gates();
         return;
     }
+    if (gates_room != s_room || room_gates_n == 0) index_room_gates(); /* the overlay is the room's: indexed once */
     gates_dirty = 0;
     tokens_dirty = 0;
     gates_room = s_room;
     gates_mode = gate_mode;
-    room_gates_n = 0;
-    uint16_t o = ov + 1;
-    for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
-        room_gate_open[i] = 0;
-        if (D[o + 1] != KIND_GATE) continue;
-        room_gates_n += 1;
-        const uint16_t id = rd16(o + 2);
-        if (id >= 1 && id <= gate_count) room_gate_open[i] = gate_open(id);
+    for (uint8_t i = 0; i < 32; i++) { gate_val[i] = 0; gate_bits[i] = 0; }
+    for (uint8_t d = 0; d < room_dist_n; d++) {
+        const uint8_t g = dist_g[d], b = g >> 3, m = BIT8[g & 7];
+        if (gate_open((uint16_t)g + 1)) { gate_val[b] |= m; gate_bits[b] |= m; }
     }
+    fill_room_gates();
 }
 
 /* ---- the debug mirror: a seqlock, written at the end of every frame ---- */
@@ -638,17 +716,7 @@ static void mirror_update(void) {
     DBG[DBG_GATE_MODE] = gate_mode;
     dbg_put16(DBG_GATE_COUNT, gate_count);
     dbg_put16(DBG_ITEM_COUNT, item_count);
-    for (uint8_t i = 0; i < DBG_GATE_BITS_SIZE; i++) DBG[DBG_GATE_BITS + i] = 0;
-    if (room_gates_n) {
-        const uint16_t ov = rd16(room_entry(s_room) + 6);
-        const uint8_t n = D[ov];
-        uint16_t o = ov + 3;
-        for (uint8_t i = 0; i < n; i++, o += OVERLAY_ENTRY_BYTES) {
-            if (!room_gate_open[i]) continue;
-            const uint16_t b = rd16(o) - 1;
-            DBG[DBG_GATE_BITS + (b >> 3)] |= BIT8[(uint8_t)b & 7];
-        }
-    }
+    for (uint8_t i = 0; i < DBG_GATE_BITS_SIZE; i++) DBG[DBG_GATE_BITS + i] = room_gates_n ? gate_bits[i] : 0;
     DBG[DBG_ROOM_GATE_N] = room_gates_n;
     /* inv[] above item_count + token_count is never set (grant refuses item ids above item_count) and the mirror
      * was zeroed at boot, so only 0..item_count + token_count is copied (the whole 256 every frame cost the frame, S3d) */
@@ -674,6 +742,8 @@ static void mirror_update(void) {
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) DBG[DBG_BLOCKS + i] = ST[ST_BLOCKS + i];
     for (uint8_t i = 0; i < 4; i++) DBG[DBG_LATCHED + i] = ST[ST_LATCHED + i];
     DBG[DBG_PUSH_HOLD] = push_hold;
+    dbg_put16(DBG_PENDING_CROSS, pending_cross);
+    DBG[DBG_HELD_PRESS] = held_press;
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -781,9 +851,15 @@ BANK1 static void draw_room(void) {
     }
     vram_adr(NAMETABLE_A + 960);
     vram_write(attr_buf, 64);
+    /* v5 (S9, measured): the room's gates are indexed and evaluated here, with the screen off, and drawn from that
+     * answer; the main loop's pass then finds nothing new. Done in the first frame after (L57: 95 gate entries) it
+     * took 1.5 frames. The answers are the same: a gate's answer is a function of the state, not of when it is asked;
+     * the pass is a full one (as gate_open per cell was before). */
+    gates_dirty = 1;
+    eval_room_gates();
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t o = ov + 1 + (uint16_t)i * OVERLAY_ENTRY_BYTES;
-        gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? (gate_open(rd16(o + 2)) || rock_broken_at(ov, n, D[o])) : 0;
+        gate_drawn[i] = (D[o + 1] == KIND_GATE && D[o + 4] != 0) ? (room_gate_open[i] || rock_broken_at(ov, n, D[o])) : 0;
     }
     room_sprites_init();
     for (uint8_t i = 0; i < 32; i++) ST[ST_DIRTY + i] = 0;
@@ -1153,7 +1229,10 @@ static void check_goal(void) {
 
 /* engineGrant: +1, saturating at COUNT_MAX; an id outside 1..item_count grants nothing. */
 static void grant(uint16_t item) {
-    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) { inv[item] += 1; gates_dirty = 1; menu_dirty = 1; }
+    if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) {
+        inv[item] += 1; gates_dirty = 1; menu_dirty = 1;
+        if (r_n_buttons != 0 && s_room != 0) after_step(); /* v5: a latch's event item puts its button down (tokens, look) */
+    }
     check_goal();
 }
 
@@ -1203,13 +1282,29 @@ static void handle_command(void) {
         if (cmd == CMD_ARRIVE) {
             /* ARRIVE in AWAIT_ARRIVAL, as the answer to an exit, as a host warp while PLAYING,
              * or to leave PARKED. */
-            if (st == RS_AWAIT_ARRIVAL || st == RS_PLAYING || st == RS_EXIT_PENDING || st == RS_PARKED) {
+            if (st == RS_EXIT_PENDING && pending_cross != 0) {
+                /* v5: the crossing is answered: the region changes, nothing else (one world, one visit); then the exit
+                 * the same step landed on */
+                s_room = pending_cross;
+                gates_room = s_room;
+                pending_cross = 0;
+                set_state(RS_PLAYING);
+                mb_put_place();
+                check_loc(loc_after_cross); /* the step's location, filed under the region arrived in */
+                loc_after_cross = 0;
+                const uint16_t x = exit_after_cross;
+                exit_after_cross = 0;
+                if (x != 0) take_exit(x, exit_after_cross_entrance);
+                done = 1;
+            } else if (st == RS_AWAIT_ARRIVAL || st == RS_PLAYING || st == RS_EXIT_PENDING || st == RS_PARKED) {
                 done = engine_arrive(arg);
             }
         } else if (cmd == CMD_PARK) {
             /* PARK while PLAYING, or as the answer to an exit (another ROM): blank and wait. */
             if (st == RS_PLAYING || st == RS_EXIT_PENDING) {
                 pending_exit = 0;
+                pending_cross = exit_after_cross = loc_after_cross = 0;
+                held_press = 0;
                 set_state(RS_PARKED);
                 ppu_off();
                 done = 1;
@@ -1221,6 +1316,7 @@ static void handle_command(void) {
                 s_y = s_from_y;
                 after_step(); /* v4: the stance changed (the tokens; a latch here was latched when it was stood on) */
                 pending_exit = 0;
+                pending_cross = exit_after_cross = loc_after_cross = 0;
                 set_state(RS_PLAYING);
                 mb_put_place();
                 done = 1;
@@ -1231,6 +1327,42 @@ static void handle_command(void) {
     last_cmd_done = done;
     n_cmds += 1;
     MB[MB_CMD_ACK] = seq;
+}
+
+/* 6.2 step 2: the payload, then event_seq, then EXIT_PENDING (input frozen) */
+static void raise_event(uint8_t type, uint16_t arg) {
+    MB[MB_EVENT_TYPE] = type;
+    mb_put16(MB_EVENT_ARG, arg);
+    event_seq += 1;
+    MB[MB_EVENT_SEQ] = event_seq;
+    set_state(RS_EXIT_PENDING);
+}
+/* the exit a step landed on: VANILLA takes it, a host is told */
+static void take_exit(uint16_t exit, uint16_t entrance) {
+    if (vanilla) {
+        if (entrance != 0) engine_arrive(entrance);
+        return;
+    }
+    raise_event(EV_EXIT_TAKEN, exit);
+    pending_exit = exit;
+}
+
+/* 6.4: the bit, then loc_seq; a location loc_checked or loc_known already has is done (VANILLA grants its item) */
+static void check_loc(uint16_t loc) {
+    if (loc == 0) return;
+    const uint16_t i = loc - 1;
+    const uint16_t b = i >> 3;
+    const uint8_t m = (uint8_t)(1 << (i & 7));
+    if (((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) == 0) {
+        MB[mb_off_loc_checked + b] |= m;
+        loc_seq += 1;
+        MB[MB_LOC_SEQ] = loc_seq;
+        n_loc_new += 1;
+        if (vanilla && last_loc_item != 0) {
+            grant(last_loc_item);
+            n_vanilla_grants += 1;
+        }
+    }
 }
 
 /* engineInput: stepPacked, then 6.4 (loc_checked; VANILLA grants the vanilla item), then
@@ -1287,35 +1419,31 @@ static void handle_input(void) {
     if (pushed) push_hold = 1;
     mb_put32(MB_STEP, s_turn);
     mb_put_place();
-    if (last_loc != 0) {
-        /* 6.4: the bit, then loc_seq; a location loc_checked or loc_known already has is done */
-        const uint16_t i = last_loc - 1;
-        const uint16_t b = i >> 3;
-        const uint8_t m = (uint8_t)(1 << (i & 7));
-        if (((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) == 0) {
-            MB[mb_off_loc_checked + b] |= m;
-            loc_seq += 1;
-            MB[MB_LOC_SEQ] = loc_seq;
-            n_loc_new += 1;
-            if (vanilla && last_loc_item != 0) {
-                grant(last_loc_item);
-                n_vanilla_grants += 1;
+    /* v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt).
+     * A host answers it first, as the maze panel asks its loop gate before the step: the location the step landed on
+     * is checked on ARRIVE(0), never on STAY (Q1 (a): a refusal leaves the panel's end state) */
+    if (r_off_owner != 0 && in <= IN_W) {
+        const uint8_t m = D[r_off_owner + (uint8_t)(s_y * r_width + s_x)];
+        if (m != 0) {
+            const uint16_t to = rd16(r_off_members + (uint16_t)(m - 1) * 2);
+            if (to != s_room) {
+                if (vanilla) {
+                    s_room = to; /* no host: the ROM crosses itself */
+                    gates_room = to; /* one world: the gate answers stand */
+                    mb_put_place();
+                } else {
+                    raise_event(EV_CROSS_TAKEN, to);
+                    pending_cross = to;
+                    exit_after_cross = last_exit;
+                    exit_after_cross_entrance = last_exit_entrance;
+                    loc_after_cross = last_loc;
+                    return;
+                }
             }
         }
     }
-    if (last_exit != 0) {
-        if (vanilla) {
-            if (last_exit_entrance != 0) engine_arrive(last_exit_entrance);
-        } else {
-            /* 6.2 step 2: the payload, then event_seq, then EXIT_PENDING (input frozen) */
-            MB[MB_EVENT_TYPE] = EV_EXIT_TAKEN;
-            mb_put16(MB_EVENT_ARG, last_exit);
-            event_seq += 1;
-            MB[MB_EVENT_SEQ] = event_seq;
-            pending_exit = last_exit;
-            set_state(RS_EXIT_PENDING);
-        }
-    }
+    check_loc(last_loc);
+    if (last_exit != 0) take_exit(last_exit, last_exit_entrance);
 }
 
 /* ---- boot (spec 6.1 step 1) ---- */
@@ -1352,6 +1480,7 @@ BANK1 static uint8_t data_ok(void) {
     {
         const uint16_t bl = rd16(0x3C);
         token_count = D[0x3E];
+        off_shared = rd16(0x40); /* v5 (S9): 0 = no shared world */
         if (bl != 0) {
             look_block_walk = D[bl];
             look_block_struck = D[bl + 1];
@@ -1484,6 +1613,13 @@ int main(void) {
         /* the menu was closed by a command that drew no room (an ARRIVE refused): draw it */
         if (menu_stale && !menu_open && in_room) draw_room();
         if (in_room) { if (menu_open) menu_input(); else handle_input(); }
+        else if (rom_state == RS_EXIT_PENDING && pending_cross != 0) {
+            /* v5 (⚖ the maintainer 2026-12-14 2400afbb, "Hold it too"): a press during a crossing's round trip is held
+             * (with B as it was) and applied once, on the first frame the crossing is answered */
+            const uint8_t pad = pad_poll(0), edge = pad & (uint8_t)~prev_pad;
+            prev_pad = pad;
+            if (edge) { held_press |= edge; held_b = (uint8_t)(pad & PAD_B); }
+        }
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) redraw_menu();

@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.8 (S8).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.9 (S9).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -64,6 +64,20 @@ lives in PRG-RAM (`layout.json` → `state`, with the door redraw's tables, move
 mirror reports `blocks` and `latched`. Code that does not fit the fixed 16 KiB is in PRG bank 1 ($A000), mapped once
 at boot and never switched (`BANK1` in `src/engine.c`). The worst case measured (a 15 × 14 room with 16 blocks, three
 buttons and a latch) has 24 % of a frame free.
+
+**v0.9 (S9, APMZ v5): shared level worlds, entry gates, doors, latch events** (⚖ the maintainer 2026-12-14
+bc3ffd02, 31a25dc5, 2400afbb; planner rulings 2026-12-14 Q1–Q5). The regions of one Seedling level share one room:
+the data's shared-world table gives each room its world, and each world its members and an owner map (a byte a
+cell). A move onto a cell another member owns is a CROSSING: with a host the ROM raises CROSS_TAKEN (event 2, arg =
+the region) and waits in EXIT_PENDING; ARRIVE(0) adopts the region (nothing else changes: one world, one visit),
+then checks the location the step landed on and raises the exit it landed on, if any; STAY goes back to the
+from-cell and checks nothing. VANILLA crosses itself. A press made while the host answers is held and applied once
+(debug mirror `held_press`; `pending_cross` = the region in flight). An ENTRY overlay entry (kind 5) refuses a move
+or a block push onto its cell in the moves its mask names, unless its gate is open (gate 0: never). A latch's
+event item (the button record's 4th byte), carried, keeps the button down on every visit and is never recorded. A
+room's gate entries are indexed once (`state`: gate_ent / ent_g / dist_g) and each distinct gate is evaluated once
+a pass: a Seedling room carries one gate on many cells, and evaluating it per cell overran the frame on a grant
+(L57: 95 gate entries, 4 gates); the debug mirror's gate bits are kept at evaluation, not rebuilt every frame.
 
 ## Files
 
