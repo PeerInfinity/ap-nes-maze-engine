@@ -6,7 +6,7 @@
   "data_format_version": 3,
   "source": {
     "repo": "PeerInfinity/ap-nes-maze-engine",
-    "commit": "efd3629370e65ce3ca8b786d5cea507e8dd8c954"
+    "commit": "3fab881ae84c2842c47dceacae2635a7e404dff8"
   },
   "toolchain": {
     "llvm_mos_sdk": "v23.4.0",
@@ -15,11 +15,11 @@
   "files": {
     "engine.nes": {
       "size": 32784,
-      "sha256": "fa32003d3e83029952ee2f17d69560703db61c7270f5a53e8a4cd340ae565272"
+      "sha256": "1a1e70eb18cb8a89b0968c159351b3eec28479941e5b8b4fea35902624230df0"
     },
     "engine.layout.json": {
-      "size": 6912,
-      "sha256": "836f52539c38add3483d875f23866c80229ed9e23730ddb839caf2a398a01a3e"
+      "size": 7796,
+      "sha256": "02663e95a911bf15e21960ef48f4c399b52137ac41a7eba3b6f4953ceed9c52b"
     }
   }
 }
