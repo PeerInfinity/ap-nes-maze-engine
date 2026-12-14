@@ -197,19 +197,19 @@
     "ines_header": 16,
     "data_slot_file_offset": 16,
     "header_slot_file_offset": 16400,
-    "prg_fixed_code_bytes": 14496,
+    "prg_fixed_code_bytes": 14500,
     "prg_fixed_capacity_bytes": 16320,
     "internal_ram_bytes": 1711,
     "sections": [
       {
         "name": ".text",
         "vma": "0xc040",
-        "size": 14218
+        "size": 14223
       },
       {
         "name": ".rodata",
-        "vma": "0xf7ca",
-        "size": 251
+        "vma": "0xf7cf",
+        "size": 250
       },
       {
         "name": ".reset",
@@ -222,6 +222,6 @@
         "size": 6
       }
     ],
-    "sha256": "1a1e70eb18cb8a89b0968c159351b3eec28479941e5b8b4fea35902624230df0"
+    "sha256": "17fcc92e46800460c081a7cc23dc0527c4b99c0018f45b7f0f196f845e7d74e4"
   }
 }
