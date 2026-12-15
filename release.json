@@ -6,7 +6,7 @@
   "data_format_version": 6,
   "source": {
     "repo": "PeerInfinity/ap-nes-maze-engine",
-    "commit": "4f19196e53492a791952d1f5ffe8087f96c6a207"
+    "commit": "e5301847800059bcc47d8abfbf0b262a310665a2"
   },
   "toolchain": {
     "llvm_mos_sdk": "v23.4.0",
