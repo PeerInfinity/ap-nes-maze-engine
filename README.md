@@ -86,8 +86,8 @@ the view slides it 16 px over 4 frames and streams the new column or row in two 
 the vblank update buffer. Meanwhile a press is held and applied once after (`push_hold`'s path), and the item ring
 waits. A room 15 wide or 14 tall goes through the same rule; a smaller one rests at tile (2, 2).
 `state` holds one look per cell (4,096 at most): written once at the room load, kept current by the cell and gate
-redraws, read by the room draw and the stream. The load blanks 3-7 frames for the converter's largest supported rooms
-where v0.9 took up to 25. The frame that takes a step draws nothing else: the camera's first move and the redraws come
+redraws, read by the room draw and the stream. The whole load runs with the screen off: 4-8 frames in the Seedling
+levels measured, where v0.9 took up to 25. The frame that takes a step draws nothing else: the camera's first move and the redraws come
 a frame later. A gate change is scanned 24 runs a frame and repainted one visible cell a frame.
 Data v6: u16 cells, the overlay as runs of equal entries along a row, the metatile table by column. The debug mirror's
 `blocks` moved to 0x174 (16 x u16). PRG is 64 KiB: the cold code (data check, menu, room draw) is in bank 2, mapped
