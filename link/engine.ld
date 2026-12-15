@@ -17,6 +17,10 @@ INPUT(reset-fixed.o)
 MEMORY {
   data_slot_rom   : ORIGIN = 0x8000, LENGTH = 0x2000
   prg_bank1       : ORIGIN = 0xA000, LENGTH = 0x2000
+  prg_bank2       : ORIGIN = 0x2A000, LENGTH = 0x2000
+  prg_bank3       : ORIGIN = 0x3A000, LENGTH = 0x2000
+  prg_bank4       : ORIGIN = 0x4A000, LENGTH = 0x2000
+  prg_bank5       : ORIGIN = 0x5A000, LENGTH = 0x2000
   header_slot_rom : ORIGIN = 0xC000, LENGTH = 0x40
   prg_rom_fixed   : ORIGIN = 0xC040, LENGTH = 0x3FC0
 }
@@ -27,6 +31,7 @@ SECTIONS {
   .header_slot_fill : { BYTE(0) } >header_slot_rom
   .prg_rom_fixed : { *(.prg_rom_fixed .prg_rom_fixed.*) } >prg_rom_fixed
   .prg_bank1 : { *(.prg_bank1 .prg_bank1.*) } >prg_bank1
+  .prg_bank2 : { *(.prg_bank2 .prg_bank2.*) } >prg_bank2
 }
 INCLUDE dpcm.ld
 INCLUDE _reset.ld
@@ -35,6 +40,10 @@ OUTPUT_FORMAT {
   INCLUDE ines-header.ld
   FULL(data_slot_rom)
   FULL(prg_bank1)
+  FULL(prg_bank2)
+  FULL(prg_bank3)
+  FULL(prg_bank4)
+  FULL(prg_bank5)
   FULL(header_slot_rom)
   FULL(prg_rom_fixed)
 }

@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.9 (S9).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.10 (S10).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -75,9 +75,24 @@ from-cell and checks nothing. VANILLA crosses itself. A press made while the hos
 (debug mirror `held_press`; `pending_cross` = the region in flight). An ENTRY overlay entry (kind 5) refuses a move
 or a block push onto its cell in the moves its mask names, unless its gate is open (gate 0: never). A latch's
 event item (the button record's 4th byte), carried, keeps the button down on every visit and is never recorded. A
-room's gate entries are indexed once (`state`: gate_ent / ent_g / dist_g) and each distinct gate is evaluated once
+room's gate entries are indexed once (`state`: gate_ent / dist_g) and each distinct gate is evaluated once
 a pass: a Seedling room carries one gate on many cells, and evaluating it per cell overran the frame on a grant
 (L57: 95 gate entries, 4 gates); the debug mirror's gate bits are kept at evaluation, not rebuilt every frame.
+
+**v0.10 (S10, APMZ v6): scrolling, the look table, 64 KiB** (⚖ the maintainer 2026-12-15 92620a11, 721b08af). A room
+bigger than one screen is shown through a 15 x 14 cell view (the TV crop) that keeps the player centred and stops
+at the room's edges. Nametables A|B are a ring of 32 x 15 cells; 17 columns x 15 rows are loaded. A step that moves
+the view slides it 16 px over 4 frames and streams the new column or row in two halves during the first two, through
+the vblank update buffer. Meanwhile a press is held and applied once after (`push_hold`'s path), and the item ring
+waits. A room 15 wide or 14 tall goes through the same rule; a smaller one rests at tile (2, 2).
+`state` holds one look per cell (4,096 at most): written once at the room load, kept current by the cell and gate
+redraws, read by the room draw and the stream. The load blanks 3-7 frames for the converter's largest supported rooms
+where v0.9 took up to 25. The frame that takes a step draws nothing else: the camera's first move and the redraws come
+a frame later. A gate change is scanned 24 runs a frame and repainted one visible cell a frame.
+Data v6: u16 cells, the overlay as runs of equal entries along a row, the metatile table by column. The debug mirror's
+`blocks` moved to 0x174 (16 x u16). PRG is 64 KiB: the cold code (data check, menu, room draw) is in bank 2, mapped
+over bank 1 at $A000 for the call; banks 3-5 are empty; the header slot's PRG offset is 0xC000.
+The converter sets the size limit (1,200 cells, 64 a side); the engine's tables end at 4,096 cells, 255 runs.
 
 ## Files
 
@@ -87,7 +102,7 @@ a pass: a Seedling room carries one gate on many cells, and evaluating it per ce
 | `tools/gen-layout.mjs` | `layout.json` → `build/layout.h` (C) + `build/layout.ld` (linker). |
 | `tools/emit-layout.mjs` | `build/engine.layout.json` = `layout.json` + the measured build (file offsets, PRG use, SHA-256). Checks the holes are empty and where the layout says. |
 | `src/engine.c` | The engine. Its step, gate check, interpreter and main loop (ring, checks, exits, vanilla, goal) are transcribed from the executable spec (below); every difference is marked `DIFFERS:`. |
-| `link/engine.ld` | 32 KiB MMC3 PRG: bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
+| `link/engine.ld` | 64 KiB MMC3 PRG (v0.10): bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), bank 2 = cold code (`.prg_bank2`, mapped at $A000 for the call), banks 3-5 empty, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
 | `harness/diff.mjs` | The differential: jsnes runs the ROM, the oracle's `packedStepper.js` runs the same bytes; the debug mirror must equal it after every step. The inventory goes in through the item ring; exits raise EXIT_PENDING and are answered with ARRIVE. The fuller differential (sphere walks, random grants, PARK/STAY, vanilla) is Archipelago-CC's `scripts/nesrom/`. |
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |
