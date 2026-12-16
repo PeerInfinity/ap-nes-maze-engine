@@ -150,6 +150,8 @@ static uint16_t off_check_items; /* header 0x42: the event item of each check an
 static uint8_t dirty_n;      /* cells marked in ST_DIRTY */
 static uint8_t push_hold;    /* 1 while a push's cells are being redrawn: a press is held (Q-S8-3) */
 static uint8_t held_press, held_b;
+static uint8_t item_due;     /* S11: an item waited out a step or a scroll: it goes before the next step */
+static uint8_t item_first;   /* S11: this frame applied that item: a press is held for the next frame */
 static uint8_t btn_down[4];  /* bit i = button i drawn down */
 /* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
  * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
@@ -1651,7 +1653,7 @@ static void handle_input(void) {
     prev_pad = pad;
     /* Q-S8-3 (⚖ the maintainer 2026-12-14 31a25dc5, "Hold and apply"): while a push's cells are redrawn, a press is
      * held (with B as it was then) and applied once, on the first frame after the last cell */
-    if (push_hold || cam_left) {
+    if (push_hold || cam_left || item_first) {
         if (edge) { held_press |= edge; held_b = (uint8_t)(pad & PAD_B); }
         return;
     }
@@ -1897,6 +1899,10 @@ int main(void) {
         vram_upd[0] = NT_UPD_EOF; /* the NMI has written last frame's door cells */
         handle_command();
         busy = 0;
+        /* 0.11.0 (⚖ the maintainer 2026-12-16 59d4df8d): an item that has waited goes first, and a press on that frame is
+         * held and applied on the next: else taps in a scrolling room kept an item waiting for as long as they went on */
+        item_first = 0;
+        if (item_due && rom_state == RS_PLAYING && !cam_left) { apply_ring(); item_due = 0; item_first = 1; }
         const uint8_t in_room = rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0);
         /* the menu was closed by a command that drew no room (an ARRIVE refused): draw it */
         if (menu_stale && !menu_open && in_room) draw_room();
@@ -1911,8 +1917,11 @@ int main(void) {
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
         /* S10: an item waits for a scroll to end (4 frames, plus the step's own); the ring keeps its place, none is lost.
          * 0.11.0 (S11): and it waits out the frame that took a step (`busy`): a step that opens something and an item in
-         * the same frame overran it (measured) */
-        if (rom_state == RS_PLAYING && !cam_left && !busy) apply_ring();
+         * the same frame overran it (measured; ⚖ the maintainer 2026-12-16 9b9100a7) */
+        if (!item_first) {
+            if (rom_state == RS_PLAYING && !cam_left && !busy) apply_ring();
+            else if (busy || cam_left) item_due = items_processed != mb_get16(MB_ITEMS_SENT);
+        }
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) { if (menu_dirty) { map_a000(2); redraw_menu(); map_a000(1); } }
         else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) { if (!camera_tick() && !busy && !redraw_cells()) redraw_gates(); }
