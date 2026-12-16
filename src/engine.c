@@ -1897,8 +1897,6 @@ int main(void) {
         vram_upd[0] = NT_UPD_EOF; /* the NMI has written last frame's door cells */
         handle_command();
         busy = 0;
-        /* S10: an item waits for a scroll to end (4 frames, plus the step's own); the ring keeps its place, none is lost */
-        if (rom_state == RS_PLAYING && !cam_left) apply_ring();
         const uint8_t in_room = rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0);
         /* the menu was closed by a command that drew no room (an ARRIVE refused): draw it */
         if (menu_stale && !menu_open && in_room) draw_room();
@@ -1911,6 +1909,10 @@ int main(void) {
             if (edge) { held_press |= edge; held_b = (uint8_t)(pad & PAD_B); }
         }
         else prev_pad = pad_poll(0); /* frozen: a press held through EXIT_PENDING is not replayed */
+        /* S10: an item waits for a scroll to end (4 frames, plus the step's own); the ring keeps its place, none is lost.
+         * 0.11.0 (S11): and it waits out the frame that took a step (`busy`): a step that opens something and an item in
+         * the same frame overran it (measured) */
+        if (rom_state == RS_PLAYING && !cam_left && !busy) apply_ring();
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) { if (menu_dirty) { map_a000(2); redraw_menu(); map_a000(1); } }
         else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) { if (!camera_tick() && !busy && !redraw_cells()) redraw_gates(); }
