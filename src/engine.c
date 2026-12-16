@@ -421,8 +421,12 @@ __attribute__((noinline)) static uint8_t block_may_enter(int16_t x, int16_t y, u
     return !entry_on((uint8_t)x, (uint8_t)y, dir);
 }
 static uint8_t pushed;
+static uint8_t moved_block;  /* S11: the block the last push moved, and the cell it left */
+static uint16_t moved_from;
 static void move_block(uint8_t i, uint16_t c) {
     mark_dirty(BLK[i]);
+    moved_block = i;
+    moved_from = BLK[i];
     if (is_sink(c)) BLK[i] = NO_CELL;
     else { BLK[i] = c; mark_dirty(c); }
     pushed = 1;
@@ -1527,6 +1531,15 @@ static void apply_ring(void) {
     }
 }
 
+/* a refused crossing's push is undone: the block is back where it was, out of the sink if it sank */
+BANK1 __attribute__((noinline)) static void unpush(void) {
+    const uint8_t i = moved_block;
+    if (BLK[i] != NO_CELL) mark_dirty(BLK[i]);
+    BLK[i] = moved_from;
+    mark_dirty(BLK[i]);
+    push_hold = 1;
+}
+
 /* engineCommand (spec 6.2). Any command is acked; one the state does not take is ignored. */
 static void handle_command(void) {
     const uint8_t seq = MB[MB_CMD_SEQ]; /* sequence byte first, then the payload (spec 1) */
@@ -1571,12 +1584,17 @@ static void handle_command(void) {
                 done = 1;
             }
         } else if (cmd == CMD_STAY) {
-            /* STAY: the exit is refused; back on the cell the step left. The step stays counted. */
+            /* STAY: back on the cell the step left. A refused exit's step stays counted, and its push stays (the maze
+             * panel steps, then asks); a refused crossing's does not (it asks first; ⚖ the maintainer 2026-12-16 59d4df8d) */
             if (st == RS_EXIT_PENDING) {
                 s_x = s_from_x;
                 s_y = s_from_y;
-                if (pending_cross != 0) /* v7: a refused crossing latched and opened nothing */
+                if (pending_cross != 0) { /* v7: a refused crossing latched and opened nothing, and is not a step */
                     for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
+                    s_turn -= 1;
+                    mb_put32(MB_STEP, s_turn);
+                    if (pushed) unpush();
+                }
                 open_n = 0;
                 after_step(AFTER_TOKENS); /* v4: the stance changed, so the tokens do; not a step: nothing latches */
                 pending_exit = 0;
@@ -1702,7 +1720,7 @@ static void handle_input(void) {
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
     }
-    for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
+    if (cross != 0) for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
     after_step(AFTER_STEP); /* v4: latches, tokens, button looks; v7: the locks */
     note_open(last_open);   /* v7: the obstacle stepped onto */
     if (cross == 0 || vanilla) commit_opens();
