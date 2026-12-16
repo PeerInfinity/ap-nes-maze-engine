@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.10 (S10): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.11 (S11): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -7,7 +7,7 @@
  * The functions below are TRANSCRIBED from them; every place the C has to differ is
  * marked "DIFFERS:" and listed in the as-builts (S2, S3b).
  *
- * The world data is APMZ v6 (packWorld.js) in the data slot (PRG bank 0, $8000). Since v2 it carries
+ * The world data is APMZ v7 (packWorld.js) in the data slot (PRG bank 0, $8000). Since v2 it carries
  * the art (nesRom/chr.js): the palettes, the CHR tiles (copied to CHR-RAM at boot), the
  * metatile table and the looks of the fixed cells, gates, items and locations.
  * The mailbox protocol is spec v1.0: section 6.1 (boot, restore window), 6.2 (exits:
@@ -44,6 +44,12 @@
  * button up and down (chr.js); a sunk block leaves the cell's own look. A push's cells are redrawn one a frame, and a
  * press made meanwhile is held and applied on the first frame after the last cell (Q-S8-3, "Hold and apply").
  *
+ * v0.11 (S11, APMZ v7): OPENED OBSTACLES (packedStepper.js S11 section; the maze's obstacleEventsOpened is the reference).
+ * A step reports what it opened as a location check with no cell: a rock it broke, a latching button it latched, a
+ * key-side lock it opened (the player stood on the lock's stand cell holding its key; open for the visit through a token)
+ * and the obstacle it stepped onto. A crossing's step reports and latches only once the crossing is accepted. The host
+ * collects the event and sends its item back through the ring; with no host the ROM gives itself the item.
+ *
  * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
 #include <stdint.h>
@@ -65,7 +71,9 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define KIND_EXIT 3
 #define KIND_ROCK 4
 #define KIND_ENTRY 5 /* v5 (S9): an entry gate: arg = gate id (0 = no entry at all), arg2 = the moves it stands on (bit d) */
+#define KIND_OPEN 6 /* v7 (S11): stepping onto the cell opened its obstacle: arg = the check to report */
 #define ROOM_EXT_BYTES 6
+#define ROCK_HEAD_BYTES 6 /* u16 at, u8 through_mask, u8 n_stances, v7 u16 check */
 #define ACTION_ENTRY_BYTES 5
 #define NO_FACING 0xFF
 
@@ -107,9 +115,10 @@ static uint8_t action_names;     /* header 0x32: the world's distinct action ids
 static uint16_t off_room_ext;    /* header 0x34 */
 static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S W (0 = look_player) */
 /* v4 (S8): blocks, sinks, buttons (header 0x3C, 0x3E) */
-#define ROOM_BLOCKS_BYTES 6
+#define ROOM_BLOCKS_BYTES 8
 #define BLOCK_ENTRY_BYTES 4
-#define BUTTON_ENTRY_BYTES 5
+#define BUTTON_ENTRY_BYTES 7
+#define OPENER_ENTRY_BYTES 8 /* v7: u16 stand, u16 gate, u8 token, u8 event item, u16 check */
 #define BLOCK_WALK 1
 #define BUTTON_LATCH 1
 #define MAX_ROOM_BLOCKS 16
@@ -121,10 +130,16 @@ static uint8_t token_count;
 static uint8_t look_block_walk, look_block_struck, look_button_up, look_button_down;
 static uint16_t r_off_blocks, r_off_buttons, r_off_sinks;
 static uint8_t r_n_blocks, r_n_buttons;
+static uint16_t r_off_openers; /* v7 (S11): the room's key-side locks; lock i's latched bit is r_n_buttons + i */
+static uint8_t r_n_openers;
+static uint16_t off_check_items; /* header 0x42: the event item of each check an opened obstacle reports */
 /* the per-visit state lives in PRG-RAM (layout.json "state"): internal RAM is nearly full */
 #define ST ((uint8_t *)STATE_ADDR)
 #define BLK ((uint16_t *)STATE_ADDR) /* 16 x u16 */
 #define ST_LATCHED 0x20
+#define OPENQ ((uint16_t *)(STATE_ADDR + 0x24)) /* v7: 8 x u16: the checks this step opened, until they are committed */
+#define MAX_OPENS 8
+#define ST_LATCHED_BEFORE 0x34 /* v7: 4: `latched` before the step, for a refused crossing */
 #define row_first (ST + 0x5A0)  /* 65: the first run of each row */
 #define LOOKT (ST + 0x600)      /* 4096: the look of every cell */
 #define DIRTY ((uint16_t *)(STATE_ADDR + 0x1600)) /* 64 x u16 */
@@ -145,6 +160,19 @@ static uint16_t pending_cross, exit_after_cross, exit_after_cross_entrance;
 static uint16_t loc_after_cross; /* v5: the location a crossing step landed on, checked when the crossing is answered */
 static void take_exit(uint16_t exit, uint16_t entrance);
 static void check_loc(uint16_t loc);
+static uint8_t open_n; /* v7: the checks in OPENQ */
+static void commit_opens(void);
+/* A step opened something: keep its check (a step opens a few at most: what it stands on, what it left, the rocks of one
+ * use). A full queue is told at once: only a use can fill it, and a use is never a crossing. */
+BANK1 static void note_open(uint16_t check) {
+    if (check == 0) return;
+    if (open_n == MAX_OPENS) commit_opens();
+    OPENQ[open_n++] = check;
+}
+/* what after_step does besides the tokens: nothing (an item, STAY), latch quietly (ARRIVE), or a step's whole tail */
+#define AFTER_TOKENS 0
+#define AFTER_ARRIVE 1
+#define AFTER_STEP 2
 /* spec 5, apHeader.js mailboxLayout: fixed 64, ring, loc_checked, loc_known, persist (0 in v1 data), gates */
 static uint16_t mb_off_ring, mb_off_loc_checked, mb_off_loc_known, mb_off_gates;
 
@@ -174,6 +202,7 @@ static uint16_t pending_exit;
 static uint8_t last_input = 0xFF, last_refused;
 static uint16_t n_inputs, n_refusals;
 static uint16_t last_loc, last_exit, last_exit_entrance;
+static uint16_t last_open; /* v7: the check of the obstacle the step entered, 0 = none */
 static uint16_t last_loc_item; /* stepPacked's locItem: the location's vanilla item (overlay arg2) */
 static uint8_t last_cmd, last_cmd_done;
 static uint16_t n_cmds, n_loc_new, n_vanilla_grants, n_ring_unknown;
@@ -306,9 +335,10 @@ static uint16_t r_player_cell; /* the room's width and the player's cell, set by
  * PRESSED when the player or a block is on its cell (packedStepper.js pressedNow); a latch pressed now latches; a button
  * is DOWN when pressed, or a latch latched this visit or whose event item is carried (packedStepper.js effective).
  * btn_down keeps what is drawn (cell_look reads it); a token is held while any of its buttons is down.
+ * v7: then the key-side locks (packedStepper.js noteLatches): after a step that ended on, or left, the lock's stand cell.
  */
-BANK1 static void after_step(void) {
-    if (r_n_buttons == 0) return;
+BANK1 static void after_step(uint8_t mode) {
+    if (r_n_buttons == 0 && r_n_openers == 0) return;
     r_player_cell = cell_of(s_x, s_y);
     static uint8_t down[4];
     static uint8_t want[32];
@@ -322,7 +352,10 @@ BANK1 static void after_step(void) {
         if (pressed) {
             down[byte] |= bit;
             /* v5: a latch whose event item is carried is down already and never recorded (the maze's noteLatches) */
-            if ((D[e + 3] & BUTTON_LATCH) && !(D[e + 4] != 0 && inv[D[e + 4]] != 0)) ST[ST_LATCHED + byte] |= bit;
+            if (mode != AFTER_TOKENS && (D[e + 3] & BUTTON_LATCH) && !(ST[ST_LATCHED + byte] & bit) && !(D[e + 4] != 0 && inv[D[e + 4]] != 0)) {
+                ST[ST_LATCHED + byte] |= bit;
+                if (mode == AFTER_STEP) note_open(rd16(e + 5));
+            }
         } else if ((D[e + 3] & BUTTON_LATCH) && ((ST[ST_LATCHED + byte] & bit) || (D[e + 4] != 0 && inv[D[e + 4]] != 0))) {
             down[byte] |= bit;
         }
@@ -333,6 +366,10 @@ BANK1 static void after_step(void) {
         for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
             const uint8_t t = D[e + 2];
             if (t != 0 && (down[b >> 3] & BIT8[b & 7])) want[t >> 3] |= BIT8[t & 7];
+        }
+        e = r_off_openers + 1;
+        for (uint8_t i = r_n_buttons; i < (uint8_t)(r_n_buttons + r_n_openers); i++, e += OPENER_ENTRY_BYTES) {
+            if (ST[ST_LATCHED + (i >> 3)] & BIT8[i & 7]) want[D[e + 4] >> 3] |= BIT8[D[e + 4] & 7];
         }
         for (uint16_t t = 1; t <= token_count; t++) {
             const uint8_t v = (want[t >> 3] & BIT8[(uint8_t)t & 7]) != 0;
@@ -345,6 +382,19 @@ BANK1 static void after_step(void) {
         if (((down[byte] ^ btn_down[byte]) & bit) == 0) continue;
         btn_down[byte] ^= bit;
         mark_dirty(rd16(e));
+    }
+    if (mode != AFTER_STEP || r_n_openers == 0) return;
+    const uint16_t from = cell_of(s_from_x, s_from_y);
+    e = r_off_openers + 1;
+    for (uint8_t i = r_n_buttons; i < (uint8_t)(r_n_buttons + r_n_openers); i++, e += OPENER_ENTRY_BYTES) {
+        const uint16_t stand = rd16(e);
+        if (stand != r_player_cell && stand != from) continue;
+        if ((ST[ST_LATCHED + (i >> 3)] & BIT8[i & 7]) || inv[D[e + 5]] != 0) continue; /* open already */
+        if (!gate_open(rd16(e + 2))) continue;
+        ST[ST_LATCHED + (i >> 3)] |= BIT8[i & 7];
+        const uint16_t t = item_count + D[e + 4];
+        if (!inv[t]) { inv[t] = 1; tokens_dirty = 1; }
+        note_open(rd16(e + 6));
     }
 }
 /* a room with tokens but no buttons holds none (arrive) */
@@ -424,16 +474,16 @@ BANK1 static uint8_t use_packed(uint8_t k) {
             if (D[o + 3] != KIND_ROCK) continue;
             const uint8_t r = D[o + 4];
             if (r >= r_n_rocks || broken_bit(r)) continue;
-            if ((D[rock_off[r] + 2] >> k) & 1) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; }
+            if ((D[rock_off[r] + 2] >> k) & 1) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open(rd16(rock_off[r] + 4)); }
         }
     }
     const uint16_t here = cell_of(s_x, s_y);
     for (uint8_t r = 0; r < r_n_rocks; r++) {
         if (broken_bit(r)) continue;
-        uint16_t st = rock_off[r] + 4;
+        uint16_t st = rock_off[r] + ROCK_HEAD_BYTES;
         const uint8_t ns = D[rock_off[r] + 3];
         for (uint8_t j = 0; j < ns; j++, st += 4) {
-            if (rd16(st) == here && D[st + 2] == s_facing && D[st + 3] == k) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; break; }
+            if (rd16(st) == here && D[st + 2] == s_facing && D[st + 3] == k) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open(rd16(rock_off[r] + 4)); break; }
         }
     }
     if (broke) { rebuild_broken_cells(); gates_moved = 1; }
@@ -444,6 +494,8 @@ BANK1 static uint8_t use_packed(uint8_t k) {
 static uint8_t step_packed(uint8_t input) {
     last_loc = 0;
     last_loc_item = 0;
+    last_open = 0;
+    open_n = 0;
     last_exit = 0;
     last_exit_entrance = 0;
     if (input == IN_WAIT) {
@@ -467,7 +519,7 @@ static uint8_t step_packed(uint8_t input) {
     if (nx < 0 || ny < 0 || nx >= r_width || ny >= r_height) return 0;
     const uint16_t cell = cell_of((uint8_t)nx, (uint8_t)ny);
     if (is_wall(cell)) return 0;
-    uint16_t loc = 0, loc_item = 0, exit = 0, exit_entrance = 0;
+    uint16_t loc = 0, loc_item = 0, exit = 0, exit_entrance = 0, open = 0;
     FOR_RUNS_AT((uint8_t)nx, (uint8_t)ny, o) {
         const uint8_t kind = D[o + 3];
         if (kind == KIND_GATE) {
@@ -478,6 +530,8 @@ static uint8_t step_packed(uint8_t input) {
         } else if (kind == KIND_EXIT) {
             exit = rd16(o + 4);
             exit_entrance = rd16(o + 6);
+        } else if (kind == KIND_OPEN) {
+            open = rd16(o + 4);
         } else if (kind == KIND_ENTRY) {
             if ((D[o + 6] & BIT8[input]) && (rd16(o + 4) == 0 || !gate_open(rd16(o + 4)))) return 0;
         }
@@ -496,6 +550,7 @@ static uint8_t step_packed(uint8_t input) {
     if (s_facing != NO_FACING) s_facing = input;
     last_loc = loc;
     last_loc_item = loc_item;
+    last_open = open;
     last_exit = exit;
     last_exit_entrance = exit_entrance;
     return 1;
@@ -512,6 +567,7 @@ static uint8_t rg_run, rg_k; /* the run being redrawn (0xFF none) and the next c
 __attribute__((noinline)) static void arrive_world(void) {
     r_off_members = r_off_owner = 0;
     pending_cross = exit_after_cross = loc_after_cross = 0;
+    open_n = 0;
     if (off_shared != 0) {
         const uint8_t w = D[off_shared + s_room - 1];
         if (w != 0) {
@@ -555,17 +611,19 @@ BANK1 static void arrive(uint16_t entrance_id) {
         r_n_rocks = r_off_rocks ? D[r_off_rocks] : 0;
         if (r_n_rocks > 32) r_n_rocks = 32; /* packWorld refuses more (MAX_ROOM_ROCKS) */
         uint16_t q = r_off_rocks + 1;
-        for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += 4 + (uint16_t)D[q + 3] * 4; }
+        for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += ROCK_HEAD_BYTES + (uint16_t)D[q + 3] * 4; }
     }
     if (r_n_rocks) clear_broken_cells();
     /* v4: the room's blocks where it lays them, nothing latched, nothing to redraw (draw_room draws it all) */
-    r_off_blocks = r_off_buttons = r_off_sinks = 0;
-    r_n_blocks = r_n_buttons = 0;
+    r_off_blocks = r_off_buttons = r_off_sinks = r_off_openers = 0;
+    r_n_blocks = r_n_buttons = r_n_openers = 0;
     if (off_room_blocks != 0) {
         const uint16_t x = off_room_blocks + (uint16_t)(s_room - 1) * ROOM_BLOCKS_BYTES;
         r_off_blocks = rd16(x);
         r_off_buttons = rd16(x + 2);
         r_off_sinks = rd16(x + 4);
+        r_off_openers = rd16(x + 6);
+        r_n_openers = r_off_openers ? D[r_off_openers] : 0; /* packWorld: buttons and locks at most 32 together */
         r_n_blocks = r_off_blocks ? D[r_off_blocks] : 0;
         r_n_buttons = r_off_buttons ? D[r_off_buttons] : 0;
         if (r_n_blocks > MAX_ROOM_BLOCKS) r_n_blocks = MAX_ROOM_BLOCKS;   /* packWorld refuses more */
@@ -574,8 +632,8 @@ BANK1 static void arrive(uint16_t entrance_id) {
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
     arrive_world();
-    after_step(); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
-    if (token_count != 0 && r_n_buttons == 0) clear_tokens(); /* a room without buttons holds no token */
+    after_step(AFTER_ARRIVE); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
+    if (token_count != 0 && r_n_buttons == 0 && r_n_openers == 0) clear_tokens(); /* a room without either holds no token */
     dirty_n = 0;
     push_hold = 0;
     held_press = 0;
@@ -1424,7 +1482,7 @@ static void check_goal(void) {
 static void grant(uint16_t item) {
     if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) {
         inv[item] += 1; gates_dirty = 1; menu_dirty = 1;
-        if (r_n_buttons != 0 && s_room != 0) after_step(); /* v5: a latch's event item puts its button down (tokens, look) */
+        if (r_n_buttons != 0 && s_room != 0) after_step(AFTER_TOKENS); /* v5: a latch's event item puts its button down (tokens, look) */
     }
     check_goal();
 }
@@ -1484,6 +1542,7 @@ static void handle_command(void) {
                 pending_cross = 0;
                 set_state(RS_PLAYING);
                 mb_put_place();
+                commit_opens(); /* v7: the step is accepted: what it opened */
                 check_loc(loc_after_cross); /* the step's location, filed under the region arrived in */
                 loc_after_cross = 0;
                 const uint16_t x = exit_after_cross;
@@ -1498,6 +1557,7 @@ static void handle_command(void) {
             if (st == RS_PLAYING || st == RS_EXIT_PENDING) {
                 pending_exit = 0;
                 pending_cross = exit_after_cross = loc_after_cross = 0;
+                open_n = 0;
                 held_press = 0;
                 set_state(RS_PARKED);
                 ppu_off();
@@ -1508,7 +1568,10 @@ static void handle_command(void) {
             if (st == RS_EXIT_PENDING) {
                 s_x = s_from_x;
                 s_y = s_from_y;
-                after_step(); /* v4: the stance changed (the tokens; a latch here was latched when it was stood on) */
+                if (pending_cross != 0) /* v7: a refused crossing latched and opened nothing */
+                    for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
+                open_n = 0;
+                after_step(AFTER_TOKENS); /* v4: the stance changed, so the tokens do; not a step: nothing latches */
                 pending_exit = 0;
                 pending_cross = exit_after_cross = loc_after_cross = 0;
                 set_state(RS_PLAYING);
@@ -1542,20 +1605,36 @@ static void take_exit(uint16_t exit, uint16_t entrance) {
 }
 
 /* 6.4: the bit, then loc_seq; a location loc_checked or loc_known already has is done (VANILLA grants its item) */
-static void check_loc(uint16_t loc) {
-    if (loc == 0) return;
+BANK1 static uint8_t mark_check(uint16_t loc) { /* 1 = newly checked */
+    if (loc == 0) return 0;
     const uint16_t i = loc - 1;
     const uint16_t b = i >> 3;
-    const uint8_t m = (uint8_t)(1 << (i & 7));
-    if (((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) == 0) {
-        MB[mb_off_loc_checked + b] |= m;
-        loc_seq += 1;
-        MB[MB_LOC_SEQ] = loc_seq;
-        n_loc_new += 1;
-        if (vanilla && last_loc_item != 0) {
-            grant(last_loc_item);
-            n_vanilla_grants += 1;
-        }
+    const uint8_t m = BIT8[(uint8_t)i & 7];
+    if ((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) return 0;
+    MB[mb_off_loc_checked + b] |= m;
+    loc_seq += 1;
+    MB[MB_LOC_SEQ] = loc_seq;
+    n_loc_new += 1;
+    return 1;
+}
+static void check_loc(uint16_t loc) {
+    if (mark_check(loc) && vanilla && last_loc_item != 0) {
+        grant(last_loc_item);
+        n_vanilla_grants += 1;
+    }
+}
+/* v7 (S11), packedStepper.js engineCheckOpens: the checks of what the step opened, in order; VANILLA gives each its event
+ * item. Run when the step is over (a step a host must answer as a crossing: at ARRIVE(0)). */
+BANK1 static void commit_opens(void) {
+    const uint8_t n = open_n;
+    open_n = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        const uint16_t check = OPENQ[i];
+        if (!mark_check(check) || !vanilla || off_check_items == 0) continue;
+        const uint8_t item = D[off_check_items + check - 1];
+        if (item == 0) continue;
+        grant(item);
+        n_vanilla_grants += 1;
     }
 }
 
@@ -1609,32 +1688,35 @@ static void handle_input(void) {
     last_refused = 0;
     s_from_x = fx;
     s_from_y = fy;
-    after_step(); /* v4: latches, tokens, button looks */
+    /* v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt) */
+    uint16_t cross = 0;
+    if (r_off_owner != 0 && in <= IN_W) {
+        const uint8_t m = D[r_off_owner + cell_of(s_x, s_y)];
+        if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
+        if (cross == s_room) cross = 0;
+    }
+    for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
+    after_step(AFTER_STEP); /* v4: latches, tokens, button looks; v7: the locks */
+    note_open(last_open);   /* v7: the obstacle stepped onto */
+    if (cross == 0 || vanilla) commit_opens();
     busy = 1;
     if (pushed) push_hold = 1;
     mb_put32(MB_STEP, s_turn);
     mb_put_place();
-    /* v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt).
-     * A host answers it first, as the maze panel asks its loop gate before the step: the location the step landed on
-     * is checked on ARRIVE(0), never on STAY (Q1 (a): a refusal leaves the panel's end state) */
-    if (r_off_owner != 0 && in <= IN_W) {
-        const uint8_t m = D[r_off_owner + cell_of(s_x, s_y)];
-        if (m != 0) {
-            const uint16_t to = rd16(r_off_members + (uint16_t)(m - 1) * 2);
-            if (to != s_room) {
-                if (vanilla) {
-                    s_room = to; /* no host: the ROM crosses itself */
-                    gates_room = to; /* one world: the gate answers stand */
-                    mb_put_place();
-                } else {
-                    raise_event(EV_CROSS_TAKEN, to);
-                    pending_cross = to;
-                    exit_after_cross = last_exit;
-                    exit_after_cross_entrance = last_exit_entrance;
-                    loc_after_cross = last_loc;
-                    return;
-                }
-            }
+    /* A host answers a crossing first, as the maze panel asks its loop gate before the step: what the step opened (v7)
+     * and landed on is told on ARRIVE(0), never on STAY (Q1 (a): a refusal leaves the panel's end state) */
+    if (cross != 0) {
+        if (vanilla) {
+            s_room = cross; /* no host: the ROM crosses itself */
+            gates_room = cross; /* one world: the gate answers stand */
+            mb_put_place();
+        } else {
+            raise_event(EV_CROSS_TAKEN, cross);
+            pending_cross = cross;
+            exit_after_cross = last_exit;
+            exit_after_cross_entrance = last_exit_entrance;
+            loc_after_cross = last_loc;
+            return;
         }
     }
     check_loc(last_loc);
@@ -1677,6 +1759,7 @@ BANK2 static uint8_t data_ok(void) {
         const uint16_t bl = rd16(0x3C);
         token_count = D[0x3E];
         off_shared = rd16(0x40); /* v5 (S9): 0 = no shared world */
+        off_check_items = rd16(0x42); /* v7 (S11) */
         if (bl != 0) {
             look_block_walk = D[bl];
             look_block_struck = D[bl + 1];

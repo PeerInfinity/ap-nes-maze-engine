@@ -2,10 +2,10 @@
 
 A generic, data-driven NES maze engine (C, [llvm-mos](https://llvm-mos.org), MMC3) for
 AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty holes; a
-converter elsewhere writes a world's packed bytes (APMZ v2) into the data slot and its
+converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.10 (S10).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.11 (S11).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -93,6 +93,13 @@ Data v6: u16 cells, the overlay as runs of equal entries along a row, the metati
 `blocks` moved to 0x174 (16 x u16). PRG is 64 KiB: the cold code (data check, menu, room draw) is in bank 2, mapped
 over bank 1 at $A000 for the call; banks 3-5 are empty; the header slot's PRG offset is 0xC000.
 The converter sets the size limit (1,200 cells, 64 a side); the engine's tables end at 4,096 cells, 255 runs.
+
+**v0.11 (S11, APMZ v7): opened obstacles** (⚖ the maintainer 2026-12-16 248d671d, 1b6adaa2, c62a4131). A step reports
+what it opened as a location check that has no cell: a rock it broke, a latching button it latched, a key-side lock (the
+player stood on the lock's stand cell with its key), the obstacle it stepped onto. The host collects that event and sends
+its item back through the ring, which keeps the obstacle open on later visits; with no host the ROM gives itself the item
+(header 0x42). A key-side lock stays open for the visit through a token; its bit follows the buttons' in the debug
+mirror's `latched`. What a crossing step opened is told after ARRIVE(0); after STAY it opened and latched nothing.
 
 ## Files
 
