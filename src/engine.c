@@ -1585,7 +1585,7 @@ static void handle_command(void) {
             }
         } else if (cmd == CMD_STAY) {
             /* STAY: back on the cell the step left. A refused exit's step stays counted, and its push stays (the maze
-             * panel steps, then asks); a refused crossing's does not (it asks first; ⚖ the maintainer 2026-12-16 59d4df8d) */
+             * panel steps, then asks); a refused crossing is no step (⚖ the maintainer 2026-12-16 59d4df8d) */
             if (st == RS_EXIT_PENDING) {
                 s_x = s_from_x;
                 s_y = s_from_y;
@@ -1728,8 +1728,8 @@ static void handle_input(void) {
     if (pushed) push_hold = 1;
     mb_put32(MB_STEP, s_turn);
     mb_put_place();
-    /* A host answers a crossing first, as the maze panel asks its loop gate before the step: what the step opened (v7)
-     * and landed on is told on ARRIVE(0), never on STAY (Q1 (a): a refusal leaves the panel's end state) */
+    /* A host answers a crossing first, and a refused one is no step: what the step opened (v7)
+     * and landed on is told on ARRIVE(0), never on STAY */
     if (cross != 0) {
         if (vanilla) {
             s_room = cross; /* no host: the ROM crosses itself */
