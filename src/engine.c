@@ -423,6 +423,7 @@ __attribute__((noinline)) static uint8_t block_may_enter(int16_t x, int16_t y, u
 static uint8_t pushed;
 static uint8_t moved_block;  /* S11: the block the last push moved, and the cell it left */
 static uint16_t moved_from;
+static uint8_t facing_before; /* S11: the facing before a crossing step */
 static void move_block(uint8_t i, uint16_t c) {
     mark_dirty(BLK[i]);
     moved_block = i;
@@ -1585,12 +1586,14 @@ static void handle_command(void) {
             }
         } else if (cmd == CMD_STAY) {
             /* STAY: back on the cell the step left. A refused exit's step stays counted, and its push stays (the maze
-             * panel steps, then asks); a refused crossing is no step (⚖ the maintainer 2026-12-16 59d4df8d) */
+             * panel steps, then asks); a refused crossing is no step (⚖ the maintainer 2026-12-16 59d4df8d, f0db5ddb) */
             if (st == RS_EXIT_PENDING) {
                 s_x = s_from_x;
                 s_y = s_from_y;
                 if (pending_cross != 0) { /* v7: a refused crossing latched and opened nothing, and is not a step */
                     for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
+                    s_facing = facing_before;
+                    MB[MB_FACING] = s_facing;
                     s_turn -= 1;
                     mb_put32(MB_STEP, s_turn);
                     if (pushed) unpush();
@@ -1701,7 +1704,7 @@ static void handle_input(void) {
     gate_mode = vanilla ? GATE_MODE_ROM_RULES : MB[MB_GATE_MODE];
     n_inputs += 1;
     last_input = in;
-    const uint8_t fx = s_x, fy = s_y;
+    const uint8_t fx = s_x, fy = s_y, ff = s_facing;
     pushed = 0;
     if (!step_packed(in)) {
         last_refused = 1; /* spec 10: a refused move is not a step */
@@ -1720,7 +1723,10 @@ static void handle_input(void) {
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
     }
-    if (cross != 0) for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
+    if (cross != 0) {
+        for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
+        facing_before = ff;
+    }
     after_step(AFTER_STEP); /* v4: latches, tokens, button looks; v7: the locks */
     note_open(last_open);   /* v7: the obstacle stepped onto */
     if (cross == 0 || vanilla) commit_opens();

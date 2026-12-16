@@ -71,7 +71,7 @@ the data's shared-world table gives each room its world, and each world its memb
 cell). A move onto a cell another member owns is a CROSSING: with a host the ROM raises CROSS_TAKEN (event 2, arg =
 the region) and waits in EXIT_PENDING; ARRIVE(0) adopts the region (nothing else changes: one world, one visit),
 then checks the location the step landed on and raises the exit it landed on, if any; STAY goes back to the
-from-cell and checks nothing, and (0.11.0) the block the step pushed is back and the step is not counted: a refused
+from-cell and checks nothing, and (0.11.0) the block the step pushed is back, the player faces as before and the step is not counted: a refused
 crossing is no step. (A refused EXIT keeps its push and its count.) VANILLA crosses itself. A press made while the host answers is held and applied once
 (debug mirror `held_press`; `pending_cross` = the region in flight). An ENTRY overlay entry (kind 5) refuses a move
 or a block push onto its cell in the moves its mask names, unless its gate is open (gate 0: never). A latch's
