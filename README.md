@@ -71,7 +71,8 @@ the data's shared-world table gives each room its world, and each world its memb
 cell). A move onto a cell another member owns is a CROSSING: with a host the ROM raises CROSS_TAKEN (event 2, arg =
 the region) and waits in EXIT_PENDING; ARRIVE(0) adopts the region (nothing else changes: one world, one visit),
 then checks the location the step landed on and raises the exit it landed on, if any; STAY goes back to the
-from-cell and checks nothing. VANILLA crosses itself. A press made while the host answers is held and applied once
+from-cell and checks nothing, and (0.11.0) the block the step pushed is back and the step is not counted: a refused
+crossing is no step. (A refused EXIT keeps its push and its count.) VANILLA crosses itself. A press made while the host answers is held and applied once
 (debug mirror `held_press`; `pending_cross` = the region in flight). An ENTRY overlay entry (kind 5) refuses a move
 or a block push onto its cell in the moves its mask names, unless its gate is open (gate 0: never). A latch's
 event item (the button record's 4th byte), carried, keeps the button down on every visit and is never recorded. A
@@ -100,6 +101,10 @@ player stood on the lock's stand cell with its key), the obstacle it stepped ont
 its item back through the ring, which keeps the obstacle open on later visits; with no host the ROM gives itself the item
 (header 0x42). A key-side lock stays open for the visit through a token; its bit follows the buttons' in the debug
 mirror's `latched`. What a crossing step opened is told after ARRIVE(0); after STAY it opened and latched nothing.
+An item waits out the frame that took a step (with a scroll, at most 5 frames), and an item that has waited goes before
+the next step: a press on that frame is held and applied on the next (⚖ the maintainer 2026-12-16 9b9100a7, 59d4df8d). A
+step that opens several locks in a room with many blocks and gates can still overrun its frame, and a one-frame press can
+then be missed; no item or opening is.
 
 ## Files
 
