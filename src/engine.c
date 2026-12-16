@@ -579,7 +579,8 @@ __attribute__((noinline)) static void arrive_world(void) {
 }
 
 /* ---- packedStepper.js arrive, transcribed (turn is kept) ---- */
-BANK1 static void arrive(uint16_t entrance_id) {
+/* v0.11 (S11): the room load's tables are cold code (the screen is off): bank 2, called through arrive_load */
+BANK2 static void arrive_load_b2(uint16_t entrance_id) {
     const uint16_t e = off_entrances + (uint16_t)(entrance_id - 1) * ENTRANCE_ENTRY_BYTES;
     s_room = rd16(e);
     s_x = D[e + 2];
@@ -631,6 +632,10 @@ BANK1 static void arrive(uint16_t entrance_id) {
     }
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
+}
+__attribute__((noinline)) static void arrive_load(uint16_t entrance_id) { map_a000(2); arrive_load_b2(entrance_id); map_a000(1); }
+BANK1 static void arrive(uint16_t entrance_id) {
+    arrive_load(entrance_id);
     arrive_world();
     after_step(AFTER_ARRIVE); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
     if (token_count != 0 && r_n_buttons == 0 && r_n_openers == 0) clear_tokens(); /* a room without either holds no token */
