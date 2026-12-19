@@ -1155,10 +1155,7 @@ static uint8_t show_cell(uint8_t x, uint8_t y) {
     return 1;
 }
 static uint8_t redraw_cells(void) {
-    /* 0.12.0: at most 2 cells looked at a frame: a step undone before its cells were drawn leaves several that look as
-     * they did, and looking at all of them in one frame overran it (measured) */
-    for (uint8_t left = 2; dirty_n != 0; left--) {
-        if (left == 0) return 1;
+    while (dirty_n != 0) {
         const uint16_t cell = DIRTY[--dirty_n];
         uint8_t y = 0;
         for (uint8_t k = 32; k != 0; k >>= 1) { const uint8_t q = y + k; if (q < r_height && ROWOFF[q] <= cell) y = q; }

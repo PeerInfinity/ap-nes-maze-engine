@@ -72,7 +72,12 @@ cell). A move onto a cell another member owns is a CROSSING: with a host the ROM
 the region) and waits in EXIT_PENDING; ARRIVE(0) adopts the region (nothing else changes: one world, one visit),
 then checks the location the step landed on and raises the exit it landed on, if any; STAY goes back to the
 from-cell and checks nothing, and (0.11.0) the block the step pushed is back, the player faces as before and the step is not counted: a refused
-crossing is no step. (A refused EXIT keeps its push and its count.) VANILLA crosses itself. A press made while the host answers is held and applied once
+crossing is no step. 0.12.0 (⚖ the maintainer 2026-12-16 691fd225): neither is a refused EXIT: STAY undoes the same things and clears
+exactly the `loc_checked` bits its step set (not one set before, not one in `loc_known`), then moves `loc_seq`; after an accepted
+crossing in the same step the region stays the new one (⚖ the maintainer 2026-12-17 452d67bc). `loc_seq` is written after the
+event of the exit the step landed on, so a host that reads in the middle of a long frame never sees those bits announced alone.
+A host must hold them until it has answered the exit. The frame that carries STAY out counts as a step's: a press on it, an item and
+a scroll wait for the next. VANILLA crosses itself. A press made while the host answers is held and applied once
 (debug mirror `held_press`; `pending_cross` = the region in flight). An ENTRY overlay entry (kind 5) refuses a move
 or a block push onto its cell in the moves its mask names, unless its gate is open (gate 0: never). A latch's
 event item (the button record's 4th byte), carried, keeps the button down on every visit and is never recorded. A
