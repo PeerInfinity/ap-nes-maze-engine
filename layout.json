@@ -1,7 +1,7 @@
 {
   "comment": "THE single definition of where things live in the engine image and in RAM. tools/gen-layout.mjs turns it into build/layout.h (C) and build/layout.ld (linker); tools/emit-layout.mjs copies it into build/engine.layout.json with the measured build facts. Offsets are hex strings so the file reads like the spec.",
   "engine": "ap-nes-maze-engine",
-  "engine_version": "0.11.0",
+  "engine_version": "0.12.0",
   "spec": "1.0",
   "data_format_version": 7,
   "features": ["walls", "moves", "rule_gates", "items_locations", "exits", "item_ring", "exit_pending", "park", "stay", "vanilla_fallback", "goal", "art", "pause_menu", "item_actions", "facing", "tall_room", "blocks", "block_sinks", "buttons", "shared_world", "entry_gates", "latch_event", "scrolling", "obstacle_events"],

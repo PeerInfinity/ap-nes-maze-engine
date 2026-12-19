@@ -139,7 +139,7 @@ static uint16_t off_check_items; /* header 0x42: the event item of each check an
 #define ST_LATCHED 0x20
 #define OPENQ ((uint16_t *)(STATE_ADDR + 0x24)) /* v7: 8 x u16: the checks this step opened, until they are committed */
 #define MAX_OPENS 8
-#define ST_LATCHED_BEFORE 0x34 /* v7: 4: `latched` before the step, for a refused crossing */
+#define ST_LATCHED_BEFORE 0x34 /* v7: 4: `latched` before the step, for a refused crossing or exit */
 #define row_first (ST + 0x5A0)  /* 65: the first run of each row */
 #define LOOKT (ST + 0x600)      /* 4096: the look of every cell */
 #define DIRTY ((uint16_t *)(STATE_ADDR + 0x1600)) /* 64 x u16 */
@@ -163,6 +163,9 @@ static uint16_t loc_after_cross; /* v5: the location a crossing step landed on, 
 static void take_exit(uint16_t exit, uint16_t entrance);
 static void check_loc(uint16_t loc);
 static uint8_t open_n; /* v7: the checks in OPENQ */
+static uint8_t marked_n;     /* 0.12.0 (S12): OPENQ's first entries after commit_opens: the checks it set, 0 = was set already */
+static uint8_t marked_any;
+static uint16_t marked_loc;  /* 0.12.0: the location this step set, 0 = none (a refused exit clears both) */
 static void commit_opens(void);
 /* A step opened something: keep its check (a step opens a few at most: what it stands on, what it left, the rocks of one
  * use). A full queue is told at once: only a use can fill it, and a use is never a crossing. */
@@ -350,7 +353,10 @@ BANK1 static void after_step(uint8_t mode) {
         const uint16_t cell = rd16(e);
         const uint8_t bit = BIT8[b & 7], byte = b >> 3;
         uint8_t pressed = cell == r_player_cell;
-        for (uint8_t i = 0; !pressed && i < r_n_blocks; i++) if (BLK[i] == cell) pressed = 1;
+        if (!pressed) {
+            const uint8_t lo = (uint8_t)cell, hi = (uint8_t)(cell >> 8); /* by bytes: 16 blocks a button, in the fullest frame */
+            for (uint8_t i = (uint8_t)(r_n_blocks * 2); i != 0;) { i -= 2; if (ST[i] == lo && ST[i + 1] == hi) { pressed = 1; break; } }
+        }
         if (pressed) {
             down[byte] |= bit;
             /* v5: a latch whose event item is carried is down already and never recorded (the maze's noteLatches) */
@@ -423,7 +429,7 @@ __attribute__((noinline)) static uint8_t block_may_enter(int16_t x, int16_t y, u
 static uint8_t pushed;
 static uint8_t moved_block;  /* S11: the block the last push moved, and the cell it left */
 static uint16_t moved_from;
-static uint8_t facing_before; /* S11: the facing before a crossing step */
+static uint8_t facing_before; /* S11: the facing before a step the host answers (a crossing, an exit) */
 static void move_block(uint8_t i, uint16_t c) {
     mark_dirty(BLK[i]);
     moved_block = i;
@@ -1149,10 +1155,13 @@ static uint8_t show_cell(uint8_t x, uint8_t y) {
     return 1;
 }
 static uint8_t redraw_cells(void) {
-    while (dirty_n != 0) {
+    /* 0.12.0: at most 2 cells looked at a frame: a step undone before its cells were drawn leaves several that look as
+     * they did, and looking at all of them in one frame overran it (measured) */
+    for (uint8_t left = 2; dirty_n != 0; left--) {
+        if (left == 0) return 1;
         const uint16_t cell = DIRTY[--dirty_n];
         uint8_t y = 0;
-        while (y + 1 < r_height && ROWOFF[y + 1] <= cell) y++;
+        for (uint8_t k = 32; k != 0; k >>= 1) { const uint8_t q = y + k; if (q < r_height && ROWOFF[q] <= cell) y = q; }
         if (show_cell((uint8_t)(cell - ROWOFF[y]), y)) { if (dirty_n == 0) push_hold = 0; return 1; }
     }
     push_hold = 0;
@@ -1532,13 +1541,39 @@ static void apply_ring(void) {
     }
 }
 
-/* a refused crossing's push is undone: the block is back where it was, out of the sink if it sank */
+/* a refused step's push is undone: the block is back where it was, out of the sink if it sank */
 BANK1 __attribute__((noinline)) static void unpush(void) {
     const uint8_t i = moved_block;
     if (BLK[i] != NO_CELL) mark_dirty(BLK[i]);
     BLK[i] = moved_from;
     mark_dirty(BLK[i]);
     push_hold = 1;
+}
+/* 0.12.0: a refused exit takes back exactly the checks its step set (one set before it, or known, was not set by it) */
+BANK1 static void unmark(uint16_t check) {
+    if (check == 0) return;
+    const uint16_t i = check - 1;
+    MB[mb_off_loc_checked + (i >> 3)] &= (uint8_t)~BIT8[(uint8_t)i & 7];
+    marked_any = 1;
+}
+/* packedStepper.js undoStep (STAY): the step the host refused did not happen. The region stays what it is now: an accepted
+ * crossing in the same step has changed it. */
+BANK1 static void undo_step(void) {
+    s_x = s_from_x;
+    s_y = s_from_y;
+    for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
+    s_facing = facing_before;
+    s_turn -= 1;
+    mb_put32(MB_STEP, s_turn);
+    if (pushed) unpush();
+    marked_any = 0;
+    for (uint8_t i = 0; i < marked_n; i++) unmark(OPENQ[i]);
+    unmark(marked_loc);
+    marked_n = 0;
+    marked_loc = 0;
+    if (marked_any) loc_seq += 1; /* the bits changed: the host reads them again */
+    open_n = 0;
+    after_step(AFTER_TOKENS); /* v4: the stance changed, so the tokens do; not a step: nothing latches */
 }
 
 /* engineCommand (spec 6.2). Any command is acked; one the state does not take is ignored. */
@@ -1585,21 +1620,12 @@ static void handle_command(void) {
                 done = 1;
             }
         } else if (cmd == CMD_STAY) {
-            /* STAY: back on the cell the step left. A refused exit's step stays counted, and its push stays (the maze
-             * panel steps, then asks); a refused crossing is no step (⚖ the maintainer 2026-12-16 59d4df8d, f0db5ddb) */
+            /* STAY: a refused crossing is no step (⚖ the maintainer 2026-12-16 59d4df8d, f0db5ddb), and neither is a
+             * refused exit (⚖ the maintainer 2026-12-16 691fd225): all the step did is undone, its checks too. After an
+             * accepted crossing only the region stays the new one (⚖ the maintainer 2026-12-17 452d67bc) */
             if (st == RS_EXIT_PENDING) {
-                s_x = s_from_x;
-                s_y = s_from_y;
-                if (pending_cross != 0) { /* v7: a refused crossing latched and opened nothing, and is not a step */
-                    for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
-                    s_facing = facing_before;
-                    MB[MB_FACING] = s_facing;
-                    s_turn -= 1;
-                    mb_put32(MB_STEP, s_turn);
-                    if (pushed) unpush();
-                }
-                open_n = 0;
-                after_step(AFTER_TOKENS); /* v4: the stance changed, so the tokens do; not a step: nothing latches */
+                undo_step();
+                busy = 1; /* as much work as a step: an item, a press and a scroll wait for the next frame */
                 pending_exit = 0;
                 pending_cross = exit_after_cross = loc_after_cross = 0;
                 set_state(RS_PLAYING);
@@ -1611,6 +1637,7 @@ static void handle_command(void) {
     last_cmd = cmd;
     last_cmd_done = done;
     n_cmds += 1;
+    MB[MB_LOC_SEQ] = loc_seq; /* what the command reported or took back, before its ack */
     MB[MB_CMD_ACK] = seq;
 }
 
@@ -1632,7 +1659,8 @@ static void take_exit(uint16_t exit, uint16_t entrance) {
     pending_exit = exit;
 }
 
-/* 6.4: the bit, then loc_seq; a location loc_checked or loc_known already has is done (VANILLA grants its item) */
+/* 6.4: the bit; the caller's step or command writes loc_seq when it is over, so after the event of an exit it landed on
+ * (0.12.0: a host that reads in the middle of the frame never sees new bits announced without their exit). A location loc_checked or loc_known already has is done (VANILLA grants its item) */
 BANK1 static uint8_t mark_check(uint16_t loc) { /* 1 = newly checked */
     if (loc == 0) return 0;
     const uint16_t i = loc - 1;
@@ -1641,12 +1669,13 @@ BANK1 static uint8_t mark_check(uint16_t loc) { /* 1 = newly checked */
     if ((MB[mb_off_loc_checked + b] | MB[mb_off_loc_known + b]) & m) return 0;
     MB[mb_off_loc_checked + b] |= m;
     loc_seq += 1;
-    MB[MB_LOC_SEQ] = loc_seq;
     n_loc_new += 1;
     return 1;
 }
 static void check_loc(uint16_t loc) {
-    if (mark_check(loc) && vanilla && last_loc_item != 0) {
+    if (!mark_check(loc)) return;
+    marked_loc = loc;
+    if (vanilla && last_loc_item != 0) {
         grant(last_loc_item);
         n_vanilla_grants += 1;
     }
@@ -1656,9 +1685,11 @@ static void check_loc(uint16_t loc) {
 BANK1 static void commit_opens(void) {
     const uint8_t n = open_n;
     open_n = 0;
+    marked_n = n;
     for (uint8_t i = 0; i < n; i++) {
         const uint16_t check = OPENQ[i];
-        if (!mark_check(check) || !vanilla || off_check_items == 0) continue;
+        if (!mark_check(check)) { OPENQ[i] = 0; continue; }
+        if (!vanilla || off_check_items == 0) continue;
         const uint8_t item = D[off_check_items + check - 1];
         if (item == 0) continue;
         grant(item);
@@ -1674,7 +1705,7 @@ static void handle_input(void) {
     prev_pad = pad;
     /* Q-S8-3 (⚖ the maintainer 2026-12-14 31a25dc5, "Hold and apply"): while a push's cells are redrawn, a press is
      * held (with B as it was then) and applied once, on the first frame after the last cell */
-    if (push_hold || cam_left || item_first) {
+    if (push_hold || cam_left || item_first || busy) {
         if (edge) { held_press |= edge; held_b = (uint8_t)(pad & PAD_B); }
         return;
     }
@@ -1723,7 +1754,9 @@ static void handle_input(void) {
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
     }
-    if (cross != 0) {
+    marked_n = 0;
+    marked_loc = 0;
+    if (cross != 0 || last_exit != 0) {
         for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED_BEFORE + i] = ST[ST_LATCHED + i];
         facing_before = ff;
     }
@@ -1752,6 +1785,7 @@ static void handle_input(void) {
     }
     check_loc(last_loc);
     if (last_exit != 0) take_exit(last_exit, last_exit_entrance);
+    MB[MB_LOC_SEQ] = loc_seq; /* after the event: the spec's sequence byte last */
 }
 
 /* ---- boot (spec 6.1 step 1) ---- */
@@ -1921,12 +1955,12 @@ int main(void) {
     for (;;) {
         frame_tick();
         vram_upd[0] = NT_UPD_EOF; /* the NMI has written last frame's door cells */
-        handle_command();
         busy = 0;
+        handle_command(); /* 0.12.0: an undone step (STAY) is a step's work: `busy`, as below */
         /* 0.11.0 (⚖ the maintainer 2026-12-16 59d4df8d): an item that has waited goes first, and a press on that frame is
          * held and applied on the next: else taps in a scrolling room kept an item waiting for as long as they went on */
         item_first = 0;
-        if (item_due && rom_state == RS_PLAYING && !cam_left) { apply_ring(); item_due = 0; item_first = 1; }
+        if (item_due && rom_state == RS_PLAYING && !cam_left && !busy) { apply_ring(); item_due = 0; item_first = 1; }
         const uint8_t in_room = rom_state == RS_PLAYING || (rom_state == RS_VANILLA && s_room != 0);
         /* the menu was closed by a command that drew no room (an ARRIVE refused): draw it */
         if (menu_stale && !menu_open && in_room) draw_room();
