@@ -784,8 +784,10 @@ BANK1 static void mirror_update(void) {
     for (uint8_t i = 0; i < DBG_GATE_BITS_SIZE; i++) DBG[DBG_GATE_BITS + i] = room_gates_n ? gate_bits[i] : 0;
     DBG[DBG_ROOM_GATE_N] = room_gates_n;
     /* inv[] above item_count + token_count is never set (grant refuses item ids above item_count) and the mirror
-     * was zeroed at boot, so only 0..item_count + token_count is copied (the whole 256 every frame cost the frame, S3d) */
-    for (uint16_t i = 0; i <= item_count + token_count; i++) DBG[DBG_INVENTORY + i] = inv[i]; /* v4: the tokens too */
+     * was zeroed at boot, so only 0..item_count + token_count is copied (the whole 256 every frame cost the frame, S3d).
+     * v4: the tokens too. An 8-bit index, from the top down (S15: a 16-bit one took 110 cycles an item); data_ok holds
+     * item_count + token_count at 255 or less. */
+    for (uint8_t i = (uint8_t)(item_count + token_count);; i--) { DBG[DBG_INVENTORY + i] = inv[i]; if (i == 0) break; }
     DBG[DBG_ENGINE_ERROR] = engine_error;
     DBG[DBG_GOAL] = goal;
     dbg_put16(DBG_ITEMS_PROCESSED, items_processed);
@@ -947,7 +949,10 @@ static void apply_scroll(void) {
     /* a room as wide (15) or as tall (14) as the view fills it; a smaller one rests at (ROOM_OX, ROOM_OY) */
     int16_t x = r_width >= 15 ? ((int16_t)cam_x << 4) + 8 : 0;
     int16_t y = r_height >= 14 ? ((int16_t)cam_y << 4) + 8 : 0;
-    if (cam_left) { x -= DX[cam_dir] * (int16_t)cam_left; y -= DY[cam_dir] * (int16_t)cam_left; }
+    if (cam_left) { /* four cases, not DX / DY times cam_left: a multiplication costs 400 cycles (S15) */
+        if (cam_dir == 1) x -= cam_left; else if (cam_dir == 3) x += cam_left;
+        else if (cam_dir == 2) y -= cam_left; else y += cam_left;
+    }
     scr_x = x; scr_y = y;
     rl_stale = 1;
     uint16_t sy = (uint16_t)y;
@@ -1459,15 +1464,17 @@ BANK2 static void menu_input(void) {
 /* The player first (lowest OAM index: drawn over everything), then each location of the room
  * whose check is not done (loc_checked | loc_known), as its look; nothing while the pause menu is up. chr.js refuses a
  * world whose room needs more than 8 sprites on a line or 64 in all. */
-static void draw_sprites(void) {
-    oam_clear();
+static void put_sprites(void) {
     if (menu_open || menu_stale) return;
     if (rom_state != RS_PLAYING && rom_state != RS_EXIT_PENDING && !(rom_state == RS_VANILLA && s_room != 0)) return;
     uint8_t player = look_player;
     if (s_facing < 4 && look_facing[s_facing] != 0) player = look_facing[s_facing];
     int16_t px = ((int16_t)s_x + 1) << 4, py = (((int16_t)s_y + 1) << 4) - 1;
     /* while the camera follows a step the player slides with it (its screen place is the resting one) */
-    if (cam_left) { px -= DX[cam_dir] * (int16_t)cam_left; py -= DY[cam_dir] * (int16_t)cam_left; }
+    if (cam_left) {
+        if (cam_dir == 1) px -= cam_left; else if (cam_dir == 3) px += cam_left;
+        else if (cam_dir == 2) py -= cam_left; else py += cam_left;
+    }
     put_world_look(px - scr_x, py - scr_y, player);
     if (rl_stale) { /* the scroll moved: where each location sprite is on screen (2 = whole, 1 = partly, 0 = off) */
         rl_stale = 0;
@@ -1483,6 +1490,16 @@ static void draw_sprites(void) {
         if (rl_vis[i] == 2) put_sprite_look(rl_sx[i], rl_sy[i], rl_look[i]);
         else put_world_look(rl_x[i] - scr_x, rl_y[i] - scr_y, rl_look[i]);
     }
+}
+extern volatile uint8_t OAM_BUF[256]; /* neslib's sprite buffer: y, tile, attributes, x a sprite */
+/* From sprite 0 on, then only the sprites not drawn are hidden (S15: oam_clear hid all 64 first). With all 64 drawn the
+ * index is back at 0, as with none drawn: the last sprite's y tells them apart (240 = hidden, and put_sprites writes
+ * below 232 only), so it is hidden before. */
+static void draw_sprites(void) {
+    OAM_BUF[63 * 4] = 240;
+    oam_set(0);
+    put_sprites();
+    if (oam_get() != 0 || OAM_BUF[63 * 4] == 240) oam_hide_rest();
 }
 
 /* ---- packedStepper.js engine loop, transcribed ---- */
