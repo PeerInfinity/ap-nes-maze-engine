@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.11 (S11): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine v0.13 (S15): a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -50,6 +50,11 @@
  * and the obstacle it stepped onto. A crossing's step reports and latches only once the crossing is accepted. The host
  * collects the event and sends its item back through the ring; with no host the ROM gives itself the item.
  *
+ * v0.13 (S15): ARROW TRAPS (packedStepper.js S15 section; the maze's armedTrapAt is the reference). A step that would end
+ * on a lane cell while the room's trap group is armed is refused: the LAST test of a step, on the stance after it, with
+ * the block it pushes where it goes. Nothing flies and nothing hurts. A lane is drawn red while armed and dark while
+ * silent by its colour alone: the bg palettes are swapped (header 0x44), no cell is redrawn.
+ *
  * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
 #include <stdint.h>
@@ -72,6 +77,7 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define KIND_ROCK 4
 #define KIND_ENTRY 5 /* v5 (S9): an entry gate: arg = gate id (0 = no entry at all), arg2 = the moves it stands on (bit d) */
 #define KIND_OPEN 6 /* v7 (S11): stepping onto the cell opened its obstacle: arg = the check to report */
+#define KIND_LANE 7 /* v0.13 (S15): an arrow trap's lane: arg = the token, + 256 = armed while it is NOT held; arg2 = the look */
 #define ROOM_EXT_BYTES 6
 #define ROCK_HEAD_BYTES 6 /* u16 at, u8 through_mask, u8 n_stances, v7 u16 check */
 #define ACTION_ENTRY_BYTES 5
@@ -140,6 +146,7 @@ static uint16_t off_check_items; /* header 0x42: the event item of each check an
 #define OPENQ ((uint16_t *)(STATE_ADDR + 0x24)) /* v7: 8 x u16: the checks this step opened, until they are committed */
 #define MAX_OPENS 8
 #define ST_LATCHED_BEFORE 0x34 /* v7: 4: `latched` before the step, for a refused crossing or exit */
+#define BLK_BEFORE ((uint16_t *)(STATE_ADDR + 0x140)) /* v0.13: 16 x u16: the blocks before a use a lane may refuse */
 #define row_first (ST + 0x5A0)  /* 65: the first run of each row */
 #define LOOKT (ST + 0x600)      /* 4096: the look of every cell */
 #define DIRTY ((uint16_t *)(STATE_ADDR + 0x1600)) /* 64 x u16 */
@@ -153,6 +160,10 @@ static uint8_t held_press, held_b;
 static uint8_t item_due;     /* S11: an item waited out a step or a scroll: it goes before the next step */
 static uint8_t item_first;   /* S11: this frame applied that item: a press is held for the next frame */
 static uint8_t btn_down[4];  /* bit i = button i drawn down */
+/* v0.13 (S15): the room's arrow traps: one group a room (the converter refuses more): its token (0 = no trap), 1 = armed
+ * while the token is NOT held, and whether the lanes are drawn armed */
+static uint16_t off_armed_palettes; /* header 0x44: the 16 bg palette bytes while armed; 0 = no room has a trap */
+static uint8_t r_lane_token, r_lane_unless, lanes_armed;
 /* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
  * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
  * to and the exit the same step landed on (raised once the crossing is answered). */
@@ -310,11 +321,12 @@ static void clear_broken_cells(void) {
 }
 BANK1 static void rebuild_broken_cells(void) {
     clear_broken_cells();
-    for (uint8_t i = 0; i < r_n_runs; i++) {
-        const uint16_t o = run_at(i);
-        if (D[o + 3] != KIND_ROCK || D[o + 4] >= 32 || !broken_bit(D[o + 4])) continue;
-        uint16_t c = cell_of(D[o + 1], D[o]);
-        for (uint8_t k = 0; k < D[o + 2]; k++, c++) broken_cells[c >> 3] |= BIT8[(uint8_t)c & 7];
+    const uint8_t *e = &D[r_ov]; /* a pointer, not run_at(i): a lane's runs are read past here too (S15, measured) */
+    for (uint8_t i = r_n_runs; i != 0; i--, e += OVERLAY_ENTRY_BYTES) {
+        if (e[3] != KIND_ROCK) continue;
+        if (e[4] >= 32 || !broken_bit(e[4])) continue;
+        uint16_t c = cell_of(e[1], e[0]);
+        for (uint8_t k = 0; k < e[2]; k++, c++) broken_cells[c >> 3] |= BIT8[(uint8_t)c & 7];
     }
 }
 
@@ -439,6 +451,33 @@ static void move_block(uint8_t i, uint16_t c) {
     pushed = 1;
 }
 
+/* packedStepper.js laneArmed: is the lane armed with the player on cell c and the blocks where BLK has them? The latches
+ * are the ones from before the step: a latch this stance presses is pressed now. */
+__attribute__((noinline)) static uint8_t lane_armed(uint16_t c) {
+    uint8_t held = 0;
+    uint16_t e = r_off_buttons + 1;
+    for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
+        if (D[e + 2] != r_lane_token) continue;
+        const uint16_t cell = rd16(e);
+        if (cell == c || block_at(cell) != NO_BLOCK
+            || ((D[e + 3] & BUTTON_LATCH) && ((ST[ST_LATCHED + (b >> 3)] & BIT8[b & 7]) || (D[e + 4] != 0 && inv[D[e + 4]] != 0)))) {
+            held = 1;
+            break;
+        }
+    }
+    return held != r_lane_unless;
+}
+/* the same for where the player stands */
+__attribute__((noinline)) static uint8_t in_armed_lane(void) {
+    if (r_lane_token != 0) FOR_RUNS_AT(s_x, s_y, o) if (D[o + 3] == KIND_LANE) return lane_armed(cell_of(s_x, s_y));
+    return 0;
+}
+/* the lanes as the tokens in inv[] have them now (after a step, an item, STAY) */
+static void lanes_now(void) {
+    lanes_armed = r_lane_token != 0 && (inv[item_count + r_lane_token] != 0) != r_lane_unless;
+}
+static void lanes_palette(void) { pal_bg(D + (lanes_armed ? off_armed_palettes : off_palettes)); }
+
 /* the room's action k (k < r_n_actions) */
 static uint16_t action_entry(uint8_t k) { return r_off_actions + (uint16_t)k * ACTION_ENTRY_BYTES; }
 static uint8_t action_usable(uint8_t k) { return eval_bytecode(rd16(action_entry(k) + 1)); }
@@ -452,6 +491,8 @@ BANK1 static uint8_t use_packed(uint8_t k) {
     const uint8_t m = D[p];
     p += 1;
     if (r_n_blocks != 0) {
+        const uint8_t dirty_before = dirty_n;
+        if (r_lane_token != 0) for (uint8_t i = 0; i < r_n_blocks; i++) BLK_BEFORE[i] = BLK[i];
         static uint8_t fx[16], fy[16];
         static int8_t ff[16];
         uint8_t nc = 0;
@@ -476,6 +517,12 @@ BANK1 static uint8_t use_packed(uint8_t k) {
             if (!block_may_enter(tx, ty, s_facing)) continue;
             move_block(i, cell_of((uint8_t)tx, (uint8_t)ty));
         }
+        /* a block moved off (or onto) a button may arm the lane the player stands in: the whole use is refused */
+        if (pushed && in_armed_lane()) {
+            for (uint8_t i = 0; i < r_n_blocks; i++) BLK[i] = BLK_BEFORE[i];
+            dirty_n = dirty_before;
+            return 0;
+        }
     }
     if (r_n_rocks == 0) return 1;
     uint8_t broke = 0;
@@ -483,9 +530,10 @@ BANK1 static uint8_t use_packed(uint8_t k) {
         const int16_t cx = (int16_t)s_x + (int8_t)D[p];
         const int16_t cy = (int16_t)s_y + (int8_t)D[p + 1];
         if (cx < 0 || cy < 0 || cx >= r_width || cy >= r_height) continue;
-        FOR_RUNS_AT((uint8_t)cx, (uint8_t)cy, o) {
-            if (D[o + 3] != KIND_ROCK) continue;
-            const uint8_t r = D[o + 4];
+        const uint8_t *e = &D[run_at(row_first[cy])]; /* FOR_RUNS_AT by a pointer, the kind first (S15, measured) */
+        for (uint8_t n = (uint8_t)(row_first[cy + 1] - row_first[cy]); n != 0; n--, e += OVERLAY_ENTRY_BYTES) {
+            if (e[3] != KIND_ROCK || (uint8_t)((uint8_t)cx - e[1]) >= e[2]) continue;
+            const uint8_t r = e[4];
             if (r >= r_n_rocks || broken_bit(r)) continue;
             if ((D[rock_off[r] + 2] >> k) & 1) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open(rd16(rock_off[r] + 4)); }
         }
@@ -533,6 +581,7 @@ static uint8_t step_packed(uint8_t input) {
     const uint16_t cell = cell_of((uint8_t)nx, (uint8_t)ny);
     if (is_wall(cell)) return 0;
     uint16_t loc = 0, loc_item = 0, exit = 0, exit_entrance = 0, open = 0;
+    uint8_t lane = 0;
     FOR_RUNS_AT((uint8_t)nx, (uint8_t)ny, o) {
         const uint8_t kind = D[o + 3];
         if (kind == KIND_GATE) {
@@ -543,6 +592,8 @@ static uint8_t step_packed(uint8_t input) {
         } else if (kind == KIND_EXIT) {
             exit = rd16(o + 4);
             exit_entrance = rd16(o + 6);
+        } else if (kind == KIND_LANE) {
+            lane = 1;
         } else if (kind == KIND_OPEN) {
             open = rd16(o + 4);
         } else if (kind == KIND_ENTRY) {
@@ -555,8 +606,16 @@ static uint8_t step_packed(uint8_t input) {
         const int16_t bx = nx + DX[input], by = ny + DY[input];
         if (bx < 0 || by < 0 || bx >= r_width || by >= r_height) return 0;
         if (!block_may_enter(bx, by, input)) return 0; /* the player is never beyond its own target */
-        move_block(b, cell_of((uint8_t)bx, (uint8_t)by));
-    }
+        const uint16_t to = cell_of((uint8_t)bx, (uint8_t)by);
+        if (lane) { /* with the block where the push takes it; a refused push leaves it where it was */
+            const uint16_t was = BLK[b];
+            BLK[b] = is_sink(to) ? NO_CELL : to;
+            const uint8_t armed = lane_armed(cell);
+            BLK[b] = was;
+            if (armed) return 0;
+        }
+        move_block(b, to);
+    } else if (lane && lane_armed(cell)) return 0;
     s_x = (uint8_t)nx;
     s_y = (uint8_t)ny;
     s_turn += 1;
@@ -609,6 +668,10 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
         uint8_t i = 0;
         for (uint8_t y = 0; y <= r_height; y++) { while (i < r_n_runs && D[run_at(i)] < y) i++; row_first[y] = i; }
         rg_run = 0xFF;
+        r_lane_token = 0;
+        if (off_armed_palettes != 0) {
+            for (i = 0; i < r_n_runs; i++) if (D[run_at(i) + 3] == KIND_LANE) { r_lane_token = D[run_at(i) + 4]; r_lane_unless = D[run_at(i) + 5]; break; }
+        }
     }
     for (uint8_t b = 0; b < 4; b++) s_broken[b] = 0;
     s_facing = NO_FACING;
@@ -843,14 +906,16 @@ static uint8_t cell_look(uint8_t x, uint8_t y) {
     for (uint8_t b = 0; b < r_n_buttons; b++) {
         if (rd16(button_entry(b)) == cell) return (btn_down[b >> 3] & BIT8[b & 7]) ? look_button_down : look_button_up;
     }
-    uint8_t exit = 0;
+    uint8_t exit = 0, lane = 0;
     const uint8_t last = row_first[y + 1];
     uint16_t o = run_at(row_first[y]);
     for (uint8_t i = row_first[y]; i < last; i++, o += OVERLAY_ENTRY_BYTES) {
         if ((uint8_t)(x - D[o + 1]) >= D[o + 2]) continue;
         if (D[o + 3] == KIND_GATE && D[o + 6] != 0 && !run_open(o) && !rock_broken_at(cell)) return D[o + 6];
         if (D[o + 3] == KIND_EXIT) exit = 1;
+        if (D[o + 3] == KIND_LANE) lane = D[o + 6];
     }
+    if (lane) return lane; /* over an exit or the entrance: the look carries what is beneath */
     if (exit) return look_exit;
     const uint16_t re = room_entry(s_room);
     if (x == D[re + 2] && y == D[re + 3]) return look_entrance;
@@ -877,9 +942,14 @@ BANK2 static void build_looks(void) {
     if (*c != lw) *c = look_entrance;
     uint16_t o = r_ov;
     for (uint8_t i = 0; i < r_n_runs; i++, o += OVERLAY_ENTRY_BYTES) {
-        if (D[o + 3] != KIND_EXIT) continue;
+        const uint8_t kind = D[o + 3];
+        if (kind != KIND_EXIT && kind != KIND_LANE) continue;
+        const uint8_t exit = kind == KIND_EXIT, lk = exit ? look_exit : D[o + 6];
         c = LOOKT + cell_of(D[o + 1], D[o]);
-        for (uint8_t k = 0; k < D[o + 2]; k++) if (c[k] != lw) c[k] = look_exit;
+        for (uint8_t k = 0; k < D[o + 2]; k++) {
+            if (c[k] == lw || (exit && c[k] != lf && c[k] != look_entrance)) continue; /* a lane drawn already stays over an exit */
+            c[k] = lk;
+        }
     }
     for (uint8_t i = r_n_runs; i-- != 0;) { /* backwards: the first shut gate of a cell wins */
         o -= OVERLAY_ENTRY_BYTES;
@@ -1058,7 +1128,8 @@ static uint8_t camera_tick(void) {
 BANK2 static void draw_room_b2(void) {
     vram_upd[0] = NT_UPD_EOF;
     ppu_off();
-    pal_bg(D + off_palettes);
+    lanes_now();
+    lanes_palette();
     menu_stale = 0;
     gates_dirty = 1;
     eval_room_gates();
@@ -1756,6 +1827,7 @@ static void handle_input(void) {
         n_refusals += 1;
         /* the maze's facingAfterBump: a refused move still turns a player who has a facing */
         if (in <= IN_W && s_facing != NO_FACING) { s_facing = in; MB[MB_FACING] = s_facing; }
+        if (r_lane_token != 0) busy = 1; /* S15: the lane test is a step's last: an item in the same frame overran it (measured), so it waits one */
         return;
     }
     last_refused = 0;
@@ -1839,6 +1911,7 @@ BANK2 static uint8_t data_ok(void) {
         token_count = D[0x3E];
         off_shared = rd16(0x40); /* v5 (S9): 0 = no shared world */
         off_check_items = rd16(0x42); /* v7 (S11) */
+        off_armed_palettes = rd16(0x44); /* v0.13 (S15) */
         if (bl != 0) {
             look_block_walk = D[bl];
             look_block_struck = D[bl + 1];
@@ -1996,7 +2069,14 @@ int main(void) {
         }
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) { if (menu_dirty) { map_a000(2); redraw_menu(); map_a000(1); } }
-        else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) { if (!camera_tick() && !busy && !redraw_cells()) redraw_gates(); }
+        else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) {
+            if (r_lane_token != 0) { /* S15: the lanes turn in the same picture as the step's sprites */
+                const uint8_t was = lanes_armed;
+                lanes_now();
+                if (was != lanes_armed) lanes_palette();
+            }
+            if (!camera_tick() && !busy && !redraw_cells()) redraw_gates();
+        }
         draw_sprites();
         mirror_update();
     }

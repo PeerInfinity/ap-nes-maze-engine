@@ -14,7 +14,7 @@ mode=${2:-remote}
 # extract-seedling-masks.mjs, and the maze's content stack (no bare imports), plus the preset worlds.
 paths=(frontend/modules/nesRom frontend/modules/mazeRoom frontend/modules/procgenCore frontend/modules/procgenPipeline frontend/modules/procgenPlayer
   frontend/modules/artLibrary frontend/modules/contentPacks frontend/modules/packConcepts frontend/modules/packStructure
-  frontend/modules/textLibrary frontend/presets/procgen_maze frontend/packs/maze scripts/nesrom scripts/procgen/reference)
+  frontend/modules/textLibrary frontend/modules/client/core frontend/presets/procgen_maze frontend/packs/maze scripts/nesrom scripts/procgen/reference)
 files=(frontend/packs/seedling/art/sheets/SeedlingFont.png frontend/packs/packs.json
   scripts/procgen/extract-seedling-masks.mjs scripts/procgen/seedlingSource.js scripts/procgen/argvHelp.js
   scripts/procgen/argvScan.js scripts/procgen/argvStrict.js scripts/procgen/maskComments.js)

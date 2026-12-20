@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.11 (S11).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.13 (S15).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -110,6 +110,18 @@ An item waits out the frame that took a step (with a scroll, at most 5 frames), 
 the next step: a press on that frame is held and applied on the next (⚖ the maintainer 2026-12-16 9b9100a7, 59d4df8d). A
 step that opens several locks in a room with many blocks and gates can still overrun its frame, and a one-frame press can
 then be missed; no item or opening is.
+
+**v0.13 (S15, APMZ v7 still): arrow traps** (⚖ the maintainer 2026-12-20 2817a95a). A LANE overlay entry (kind 7) names the
+token of the room's trap group and whether the group is armed while the token is held or while it is not (one group a
+room). The last test of a step, on the stance after it: a move that would end on an armed lane cell is refused, and so is
+a use that moved a block while the player stands on one (the blocks are put back). Nothing flies and nothing hurts.
+TURN, WAIT, a use that moves no block and an ARRIVE are never refused by a lane. A lane's cells are drawn once, with dots
+of one colour: that colour is dark while the lanes are silent and red while they are armed, by swapping the background
+palettes (header 0x44 = the armed ones) in the same picture as the step's sprites, so no cell is redrawn however many
+lanes turn. A refused step in a room with lanes counts as a step's frame: an item waits for the next one (measured).
+To make room in the frame the sprite writer, the camera, the debug mirror's inventory copy and the rock search were
+rewritten without changing a picture or a mirror byte (compared with 0.12.0 frame by frame over the same presses). The
+fullest step measured with five lanes turning takes 94 % of a frame, without lanes 87 % (0.12.0: 94 %).
 
 ## Files
 
