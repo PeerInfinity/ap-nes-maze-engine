@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.14 (S17).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.15 (S20).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -136,6 +136,15 @@ item waits for the next one. The pull code is in PRG bank 3, which also took the
 fixed bank; a room load in a world without pulls runs none of it. The fullest step measured in a room with pulls takes 69 % of a frame (an item
 arriving in the frame of a step); the fullest step without them, with five
 lanes turning, takes 94 % (0.13.0: 0.5 % less).
+
+**v0.15 (S20, APMZ v7 still): struck tokens** (⚖ the maintainer 2026-12-21). A button entry with flag 2 is a STRUCK button: it
+stands for a rope or a light pole whose token something else reads (a trap group, another gate). It is down while its rock (the
+entry's last field, a rock index instead of a check) is broken or its event item is held; it never latches, reports nothing and
+has no look. A use breaks its rocks first, then pushes blocks on the state before it, then asks the lanes about the state after
+both; a refused use puts the rocks, the blocks and the tokens back. A rope or pole whose token only it reads needs no button: its
+rock and its gate do it. To keep a use in its frame it is one pass over
+the footprint for rocks and blocks, it only adds the cells it broke, and an item that no button names skips the token pass. The
+fullest step measured in a level with a rope or a pole, with no host, takes 89 % of a frame (0.14.0: over one frame).
 
 ## Files
 

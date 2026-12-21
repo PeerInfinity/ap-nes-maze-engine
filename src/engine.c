@@ -129,6 +129,7 @@ static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S 
 #define OPENER_ENTRY_BYTES 8 /* v7: u16 stand, u16 gate, u8 token, u8 event item, u16 check */
 #define BLOCK_WALK 1
 #define BUTTON_LATCH 1
+#define BUTTON_STRUCK 2 /* S20: a rope or a pole: down while its rock (the entry's last field) is broken or its event item is carried */
 #define MAX_ROOM_BLOCKS 16
 #define MAX_ROOM_BUTTONS 32
 #define NO_CELL 0xFFFF
@@ -333,8 +334,8 @@ static void clear_broken_cells(void) {
     const uint16_t nb = (uint16_t)(ROWOFF[r_height - 1] + D[room_entry(s_room)] + 7) >> 3;
     for (uint16_t b = 0; b < nb; b++) broken_cells[b] = 0;
 }
-BANK1 static void rebuild_broken_cells(void) {
-    clear_broken_cells();
+/* the broken rocks' cells into broken_cells: a use only adds to them (a rock never mends inside a visit) */
+BANK1 static void add_broken_cells(void) {
     const uint8_t *e = &D[r_ov]; /* a pointer, not run_at(i): a lane's runs are read past here too (S15, measured) */
     for (uint8_t i = r_n_runs; i != 0; i--, e += OVERLAY_ENTRY_BYTES) {
         if (e[3] != KIND_ROCK) continue;
@@ -365,6 +366,7 @@ static uint16_t r_player_cell; /* the room's width and the player's cell, set by
  * The maze's noteLatches, then the tokens, then the buttons whose look changed (a redraw). One pass: a button is
  * PRESSED when the player or a block is on its cell (packedStepper.js pressedNow); a latch pressed now latches; a button
  * is DOWN when pressed, or a latch latched this visit or whose event item is carried (packedStepper.js effective).
+ * S20: a STRUCK button (a rope, a light pole) is down while its rock is broken or its event item is carried.
  * btn_down keeps what is drawn (cell_look reads it); a token is held while any of its buttons is down.
  * v7: then the key-side locks (packedStepper.js noteLatches): after a step that ended on, or left, the lock's stand cell.
  */
@@ -378,6 +380,10 @@ BANK1 static void after_step(uint8_t mode) {
     for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
         const uint16_t cell = rd16(e);
         const uint8_t bit = BIT8[b & 7], byte = b >> 3;
+        if (D[e + 3] & BUTTON_STRUCK) { /* no latch, no check: its rock keeps the one and reports the other */
+            if (broken_bit(D[e + 5]) || (D[e + 4] != 0 && inv[D[e + 4]] != 0)) down[byte] |= bit;
+            continue;
+        }
         uint8_t pressed = cell == r_player_cell;
         if (!pressed) {
             const uint8_t lo = (uint8_t)cell, hi = (uint8_t)(cell >> 8); /* by bytes: 16 blocks a button, in the fullest frame */
@@ -405,9 +411,10 @@ BANK1 static void after_step(uint8_t mode) {
         for (uint8_t i = r_n_buttons; i < (uint8_t)(r_n_buttons + r_n_openers); i++, e += OPENER_ENTRY_BYTES) {
             if (ST[ST_LATCHED + (i >> 3)] & BIT8[i & 7]) want[D[e + 4] >> 3] |= BIT8[D[e + 4] & 7];
         }
-        for (uint16_t t = 1; t <= token_count; t++) {
-            const uint8_t v = (want[t >> 3] & BIT8[(uint8_t)t & 7]) != 0;
-            if (inv[item_count + t] != v) { inv[item_count + t] = v; tokens_dirty = 1; }
+        uint8_t *held = &inv[item_count];
+        for (uint8_t t = token_count; t != 0; t--) {
+            const uint8_t v = (want[t >> 3] & BIT8[t & 7]) != 0;
+            if (held[t] != v) { held[t] = v; tokens_dirty = 1; }
         }
     }
     e = r_off_buttons + 1;
@@ -415,7 +422,7 @@ BANK1 static void after_step(uint8_t mode) {
         const uint8_t byte = b >> 3, bit = BIT8[b & 7];
         if (((down[byte] ^ btn_down[byte]) & bit) == 0) continue;
         btn_down[byte] ^= bit;
-        mark_dirty(rd16(e));
+        if (!(D[e + 3] & BUTTON_STRUCK)) mark_dirty(rd16(e));
     }
     if (mode != AFTER_STEP || r_n_openers == 0) return;
     const uint16_t from = cell_of(s_from_x, s_from_y);
@@ -473,8 +480,10 @@ __attribute__((noinline)) static uint8_t lane_armed(uint16_t c) {
     for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
         if (D[e + 2] != r_lane_token) continue;
         const uint16_t cell = rd16(e);
-        if (cell == c || block_at(cell) != NO_BLOCK
-            || ((D[e + 3] & BUTTON_LATCH) && ((ST[ST_LATCHED + (b >> 3)] & BIT8[b & 7]) || (D[e + 4] != 0 && inv[D[e + 4]] != 0)))) {
+        const uint8_t flags = D[e + 3];
+        if (((flags & BUTTON_STRUCK) ? broken_bit(D[e + 5]) : (cell == c || block_at(cell) != NO_BLOCK))
+            || ((flags & BUTTON_LATCH) && (ST[ST_LATCHED + (b >> 3)] & BIT8[b & 7]))
+            || (flags != 0 && D[e + 4] != 0 && inv[D[e + 4]] != 0)) {
             held = 1;
             break;
         }
@@ -501,68 +510,73 @@ static uint8_t action_usable(uint8_t k) { return eval_bytecode(rd16(action_entry
 BANK1 static uint8_t use_packed(uint8_t k) {
     if (s_facing == NO_FACING || k >= r_n_actions) return 0;
     if (!action_usable(k)) return 0;
-    uint16_t p = rd16(action_entry(k) + 3);
-    for (uint8_t f = 0; f < s_facing; f++) p += 1 + (uint16_t)D[p] * 2;
-    const uint8_t m = D[p];
-    p += 1;
-    if (r_n_blocks != 0) {
-        const uint8_t dirty_before = dirty_n;
-        if (r_lane_token != 0) for (uint8_t i = 0; i < r_n_blocks; i++) BLK_BEFORE[i] = BLK[i];
-        static uint8_t fx[16], fy[16];
-        static int8_t ff[16];
-        uint8_t nc = 0;
-        uint16_t q = p;
-        for (uint8_t j = 0; j < m && nc < 16; j++, q += 2) {
-            const int8_t ox = (int8_t)D[q], oy = (int8_t)D[q + 1];
-            const int16_t cx = (int16_t)s_x + ox, cy = (int16_t)s_y + oy;
-            if (cx < 0 || cy < 0 || cx >= r_width || cy >= r_height) continue;
-            const int8_t far = (int8_t)(ox * DX[s_facing] + oy * DY[s_facing]);
-            uint8_t at = nc;
-            while (at > 0 && !(ff[at - 1] > far || (ff[at - 1] == far && (fy[at - 1] < cy || (fy[at - 1] == cy && fx[at - 1] < cx))))) {
-                fx[at] = fx[at - 1]; fy[at] = fy[at - 1]; ff[at] = ff[at - 1]; at--;
+    const uint8_t *p = &D[rd16(action_entry(k) + 3)];
+    for (uint8_t f = 0; f < s_facing; f++) p += 1 + (uint16_t)*p * 2;
+    const uint8_t kbit = BIT8[k], dirty_before = dirty_n, n_blocks = r_n_blocks, n_rocks = r_n_rocks;
+    uint8_t was_broken[4], broke = 0;
+    for (uint8_t i = 0; i < 4; i++) was_broken[i] = s_broken[i];
+    /* one pass over the footprint: the rocks it breaks, and the blocks it may push, the farthest along the facing first
+     * (then y, then x). A push never moves a block onto a cell still to come (it goes one farther), so the blocks are
+     * found before the first push; what a push may enter reads broken_cells, which is as before the use. */
+    static uint8_t fb[16];
+    static int8_t ff[16];
+    uint8_t nc = 0;
+    for (uint8_t j = *p++; j != 0; j--, p += 2) {
+        const uint8_t cx = (uint8_t)(s_x + p[0]), cy = (uint8_t)(s_y + p[1]); /* off the grid on either side is over the size */
+        if (cx >= r_width || cy >= r_height) continue;
+        if (n_blocks != 0) {
+            const uint8_t i = block_at(cell_of(cx, cy));
+            if (i != NO_BLOCK && nc < 16 && (D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES + 3] & kbit)) {
+                const int8_t far = s_facing == 0 ? (int8_t)-(int8_t)p[1] : s_facing == 1 ? (int8_t)p[0] : s_facing == 2 ? (int8_t)p[1] : (int8_t)-(int8_t)p[0];
+                uint8_t at = nc++;
+                /* equal distance: by cell, which is y then x */
+                while (at > 0 && !(ff[at - 1] > far || (ff[at - 1] == far && BLK[fb[at - 1]] < BLK[i]))) { fb[at] = fb[at - 1]; ff[at] = ff[at - 1]; at--; }
+                fb[at] = i; ff[at] = far;
             }
-            fx[at] = (uint8_t)cx; fy[at] = (uint8_t)cy;
-            ff[at] = far;
-            nc += 1;
         }
-        for (uint8_t j = 0; j < nc; j++) {
-            const uint8_t i = block_at(cell_of(fx[j], fy[j]));
-            if (i == NO_BLOCK || !((D[r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES + 3] >> k) & 1)) continue;
-            const int16_t tx = (int16_t)fx[j] + DX[s_facing], ty = (int16_t)fy[j] + DY[s_facing];
-            if (!block_may_enter(tx, ty, s_facing)) continue;
-            move_block(i, cell_of((uint8_t)tx, (uint8_t)ty));
-        }
-        /* a block moved off (or onto) a button may arm the lane the player stands in: the whole use is refused */
-        if (pushed && in_armed_lane()) {
-            for (uint8_t i = 0; i < r_n_blocks; i++) BLK[i] = BLK_BEFORE[i];
-            dirty_n = dirty_before;
-            return 0;
+        if (n_rocks == 0) continue;
+        const uint8_t r0 = row_first[cy];
+        const uint8_t *e = &D[run_at(r0)]; /* FOR_RUNS_AT by a pointer, the kind first (S15, measured) */
+        for (uint8_t n = (uint8_t)(row_first[(uint8_t)(cy + 1)] - r0); n != 0; n--, e += OVERLAY_ENTRY_BYTES) {
+            if (e[3] != KIND_ROCK || (uint8_t)(cx - e[1]) >= e[2]) continue;
+            const uint8_t r = e[4];
+            if (r >= n_rocks || broken_bit(r)) continue;
+            const uint8_t *h = &D[rock_off[r]];
+            if (h[2] & kbit) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open((uint16_t)(h[4] | ((uint16_t)h[5] << 8))); }
         }
     }
-    if (r_n_rocks == 0) return 1;
-    uint8_t broke = 0;
-    for (uint8_t j = 0; j < m; j++, p += 2) {
-        const int16_t cx = (int16_t)s_x + (int8_t)D[p];
-        const int16_t cy = (int16_t)s_y + (int8_t)D[p + 1];
-        if (cx < 0 || cy < 0 || cx >= r_width || cy >= r_height) continue;
-        const uint8_t *e = &D[run_at(row_first[cy])]; /* FOR_RUNS_AT by a pointer, the kind first (S15, measured) */
-        for (uint8_t n = (uint8_t)(row_first[cy + 1] - row_first[cy]); n != 0; n--, e += OVERLAY_ENTRY_BYTES) {
-            if (e[3] != KIND_ROCK || (uint8_t)((uint8_t)cx - e[1]) >= e[2]) continue;
-            const uint8_t r = e[4];
-            if (r >= r_n_rocks || broken_bit(r)) continue;
-            if ((D[rock_off[r] + 2] >> k) & 1) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open(rd16(rock_off[r] + 4)); }
+    if (nc != 0) {
+        if (r_lane_token != 0) for (uint8_t i = 0; i < n_blocks; i++) BLK_BEFORE[i] = BLK[i];
+        for (uint8_t j = 0; j < nc; j++) {
+            const uint16_t c = BLK[fb[j]];
+            uint8_t y = 0, x;
+            while ((uint8_t)(y + 1) < r_height && ROWOFF[(uint8_t)(y + 1)] <= c) y++;
+            x = (uint8_t)(c - ROWOFF[y]);
+            const int16_t tx = (int16_t)x + DX[s_facing], ty = (int16_t)y + DY[s_facing];
+            if (!block_may_enter(tx, ty, s_facing)) continue;
+            move_block(fb[j], cell_of((uint8_t)tx, (uint8_t)ty));
         }
     }
     const uint16_t here = cell_of(s_x, s_y);
-    for (uint8_t r = 0; r < r_n_rocks; r++) {
-        if (broken_bit(r)) continue;
-        uint16_t st = rock_off[r] + ROCK_HEAD_BYTES;
-        const uint8_t ns = D[rock_off[r] + 3];
+    for (uint8_t r = 0; r < n_rocks; r++) {
+        uint16_t st = rock_off[r];
+        const uint8_t ns = D[st + 3];
+        if (ns == 0 || broken_bit(r)) continue;
+        st += ROCK_HEAD_BYTES;
         for (uint8_t j = 0; j < ns; j++, st += 4) {
             if (rd16(st) == here && D[st + 2] == s_facing && D[st + 3] == k) { s_broken[r >> 3] |= BIT8[r & 7]; broke = 1; note_open(rd16(rock_off[r] + 4)); break; }
         }
     }
-    if (broke) { rebuild_broken_cells(); gates_moved = 1; }
+    /* a block moved off (or onto) a button may arm the lane the player stands in: the whole use is refused. After the
+     * strikes: a rope this use cut silences the lane */
+    if (pushed && in_armed_lane()) {
+        for (uint8_t i = 0; i < r_n_blocks; i++) BLK[i] = BLK_BEFORE[i];
+        for (uint8_t i = 0; i < 4; i++) s_broken[i] = was_broken[i];
+        dirty_n = dirty_before;
+        open_n = 0;
+        return 0;
+    }
+    if (broke) { add_broken_cells(); gates_moved = 1; }
     return 1;
 }
 
@@ -1011,7 +1025,7 @@ static uint8_t cell_look(uint8_t x, uint8_t y) {
         if (b != NO_BLOCK) return (D[r_off_blocks + 1 + (uint16_t)b * BLOCK_ENTRY_BYTES + 2] & BLOCK_WALK) ? look_block_walk : look_block_struck;
     }
     for (uint8_t b = 0; b < r_n_buttons; b++) {
-        if (rd16(button_entry(b)) == cell) return (btn_down[b >> 3] & BIT8[b & 7]) ? look_button_down : look_button_up;
+        if (rd16(button_entry(b)) == cell && !(D[button_entry(b) + 3] & BUTTON_STRUCK)) return (btn_down[b >> 3] & BIT8[b & 7]) ? look_button_down : look_button_up;
     }
     uint8_t exit = 0, lane = 0;
     const uint8_t last = row_first[y + 1];
@@ -1067,6 +1081,7 @@ BANK2 static void build_looks(void) {
         for (uint8_t k = 0; k < len; k++) if (c[k] != lw && !rock_broken_at(at + k)) c[k] = lk;
     }
     for (uint8_t b = r_n_buttons; b-- != 0;) {
+        if (D[button_entry(b) + 3] & BUTTON_STRUCK) continue;
         c = LOOKT + rd16(button_entry(b));
         if (*c != lw) *c = (btn_down[b >> 3] & BIT8[b & 7]) ? look_button_down : look_button_up;
     }
@@ -1708,7 +1723,16 @@ static void check_goal(void) {
 static void grant(uint16_t item) {
     if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) {
         inv[item] += 1; gates_dirty = 1; menu_dirty = 1;
-        if (r_n_buttons != 0 && s_room != 0) after_step(AFTER_TOKENS); /* v5: a latch's event item puts its button down (tokens, look) */
+        /* v5: a latch's event item puts its button down (tokens, look), and S20 a rope's or a pole's. No other item does: the
+         * whole pass only for a button this item names that is not down yet */
+        if (s_room != 0) {
+            uint16_t e = r_off_buttons + 5;
+            for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
+                if (D[e] != (uint8_t)item || (btn_down[b >> 3] & BIT8[b & 7])) continue;
+                after_step(AFTER_TOKENS);
+                break;
+            }
+        }
     }
     check_goal();
 }
