@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.13 (S15).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.14 (S17).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -123,6 +123,20 @@ To make room in the frame the sprite writer, the camera, the debug mirror's inve
 rewritten without changing a picture or a mirror byte (compared with 0.12.0 frame by frame over the same presses). The
 fullest step measured with five lanes turning takes 94 % of a frame, without lanes 87 % (0.12.0: 94 %).
 
+**v0.14 (S17, APMZ v7 still): pulls** (⚖ the maintainer 2026-12-20 a8132c46). A LavaTrap reels the player onto its own cell.
+The data's pull table (header 0x46, a world without a pull has 0) gives a room up to 8 traps: the trap's cell, its clearance (a
+gate id), the cells it grabs from (its disc), the cells it stays armed on (its range), and the moves that pass or that it
+yields. A move into a disc from outside it, or while the trap is armed, ends on the trap's cell; a move that PASSES leaves the
+player where they stepped and arms the trap; a WAIT in the disc of an armed trap is reeled too. A step two traps would take is
+refused. Without the clearance nothing happens. Which traps are armed is per-visit state (debug mirror `pull_armed`): ARRIVE
+clears it, a save state keeps it, STAY puts it back. A step's CROSSING is the one of the cell it ends on, a reel's too, so a WAIT
+can cross. A PULL overlay entry (kind 8) carries only the look: dots on the disc's cells, which the armed palettes (header
+0x44) turn orange while the room's traps can pull and dark while they cannot. A step in a room with pulls takes its frame: an
+item waits for the next one. The pull code is in PRG bank 3, which also took the room load's world and gate index from the
+fixed bank; a room load in a world without pulls runs none of it. The fullest step measured in a room with pulls takes 69 % of a frame (an item
+arriving in the frame of a step); the fullest step without them, with five
+lanes turning, takes 94 % (0.13.0: 0.5 % less).
+
 ## Files
 
 | Path | What |
@@ -131,7 +145,7 @@ fullest step measured with five lanes turning takes 94 % of a frame, without lan
 | `tools/gen-layout.mjs` | `layout.json` → `build/layout.h` (C) + `build/layout.ld` (linker). |
 | `tools/emit-layout.mjs` | `build/engine.layout.json` = `layout.json` + the measured build (file offsets, PRG use, SHA-256). Checks the holes are empty and where the layout says. |
 | `src/engine.c` | The engine. Its step, gate check, interpreter and main loop (ring, checks, exits, vanilla, goal) are transcribed from the executable spec (below); every difference is marked `DIFFERS:`. |
-| `link/engine.ld` | 64 KiB MMC3 PRG (v0.10): bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), bank 2 = cold code (`.prg_bank2`, mapped at $A000 for the call), banks 3-5 empty, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
+| `link/engine.ld` | 64 KiB MMC3 PRG (v0.10): bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), bank 2 = cold code (`.prg_bank2`, mapped at $A000 for the call), bank 3 = more cold code and the pulls (`.prg_bank3`, v0.14), banks 4-5 empty, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
 | `harness/diff.mjs` | The differential: jsnes runs the ROM, the oracle's `packedStepper.js` runs the same bytes; the debug mirror must equal it after every step. The inventory goes in through the item ring; exits raise EXIT_PENDING and are answered with ARRIVE. The fuller differential (sphere walks, random grants, PARK/STAY, vanilla) is Archipelago-CC's `scripts/nesrom/`. |
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |

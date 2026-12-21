@@ -166,6 +166,18 @@ static uint8_t btn_down[4];  /* bit i = button i drawn down */
  * while the token is NOT held, and whether the lanes are drawn armed */
 static uint16_t off_armed_palettes; /* header 0x44: the 16 bg palette bytes while armed; 0 = no room has a trap */
 static uint8_t r_lane_token, r_lane_unless, lanes_armed;
+/* 0.14.0 (S17): pulls (LavaTraps; packedStepper.js pullStep). Header 0x46 = off_pulls: u8 n, n x (u16 the room's walls
+ * offset, u16 its table); 0 = no room has a pull. A table: u8 traps, traps x PULL_ENTRY (u16 cell, u8 x, u8 y, u16 gate,
+ * u16 the disc's bitset, u16 the range's bitset, u16 the special steps: u8 n, n x (u16 cell stepped onto, u8: bits 0-3 =
+ * the directions that pass, 4-7 = those that yield)). The overlay entry (KIND_PULL) is the look only.
+ * r_pulls, r_pull_n = the room's traps; pull_live = the first one's gate, which all of a room share (features.js refuses
+ * two). Which traps are armed (bit i = trap i) is per-visit state: ST_ARMED, and as it was before the step, for STAY. */
+#define PULL_ENTRY_BYTES 12
+#define KIND_PULL 8
+#define ST_ARMED 0x38
+#define ST_ARMED_BEFORE 0x39
+static uint16_t off_pulls, r_pulls;
+static uint8_t r_pull_n, pull_live;
 /* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
  * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
  * to and the exit the same step landed on (raised once the crossing is answered). */
@@ -476,6 +488,7 @@ __attribute__((noinline)) static uint8_t in_armed_lane(void) {
 }
 /* the lanes as the tokens in inv[] have them now (after a step, an item, STAY) */
 static void lanes_now(void) {
+    if (r_pull_n != 0) { lanes_armed = pull_live && off_armed_palettes != 0; return; }
     lanes_armed = r_lane_token != 0 && (inv[item_count + r_lane_token] != 0) != r_lane_unless;
 }
 static void lanes_palette(void) { pal_bg(D + (lanes_armed ? off_armed_palettes : off_palettes)); }
@@ -554,6 +567,71 @@ BANK1 static uint8_t use_packed(uint8_t k) {
 }
 
 /* ---- packedStepper.js stepPacked, transcribed. Returns 1 accepted, 0 refused. ---- */
+/* packedStepper.js pullStep: 0 = refused (two traps take the step), 1 = no reel, 2 = reeled to pull_x, pull_y */
+static uint8_t pull_x, pull_y;
+static const uint8_t *pe;   /* the trap's entry */
+static uint16_t pq_cell;
+/* is pq_cell in the bitmap the entry names at field f? */
+BANK3 static uint8_t pull_has(uint8_t f) {
+    const uint8_t *b = D + (uint16_t)(pe[f] | ((uint16_t)pe[(uint8_t)(f + 1)] << 8));
+    return b[pq_cell >> 3] & BIT8[(uint8_t)pq_cell & 7];
+}
+BANK3 static uint8_t pull_gate(void) { return gate_open((uint16_t)(pe[4] | ((uint16_t)pe[5] << 8))); }
+/* pass (low nibble) and yield (high) directions of the step into pq_cell */
+BANK3 static uint8_t pull_dirs(void) {
+    const uint8_t *q = D + (uint16_t)(pe[10] | ((uint16_t)pe[11] << 8));
+    for (uint8_t n = *q++; n != 0; n--, q += 3) if (q[0] == (uint8_t)pq_cell && q[1] == (uint8_t)(pq_cell >> 8)) return q[2];
+    return 0;
+}
+/* The traps that take the step into `to` (a WAIT: from == to): the disc holds the cell; a move into it from outside, or armed
+ * already, that does not yield; a WAIT beside an armed trap whose gate is open. Two = the step is refused. One: a pass arms it, any
+ * other step ends on its cell, if its gate is open. Then every trap whose range the player has left disarms. */
+BANK3 static uint8_t pull_step_b3(uint16_t from, uint16_t to, uint8_t dir) {
+    uint8_t armed = ST[ST_ARMED], pass = 0, res = 1, bit = 1, taker = 0;
+    const uint8_t *te = 0;
+    pe = D + r_pulls;
+    for (uint8_t i = r_pull_n; i != 0; i--, pe += PULL_ENTRY_BYTES, bit <<= 1) {
+        pq_cell = to;
+        if (!pull_has(6)) continue;
+        uint8_t m = 0;
+        if (dir == IN_WAIT) {
+            if (!(armed & bit) || (pe[2] == s_x && pe[3] == s_y) || !pull_gate()) continue;
+        } else {
+            m = pull_dirs();
+            if (m & (uint8_t)(BIT8[dir] << 4)) continue;
+            m &= BIT8[dir];
+            pq_cell = from;
+            if (!(armed & bit) && pull_has(6)) continue;
+        }
+        if (taker) return 0;
+        taker = bit;
+        te = pe;
+        pass = m;
+    }
+    pq_cell = to;
+    if (taker) {
+        pe = te;
+        if (dir == IN_WAIT || pull_gate()) {
+            if (!pass) { res = 2; armed &= (uint8_t)~taker; pull_x = pe[2]; pull_y = pe[3]; pq_cell = pe[0] | ((uint16_t)pe[1] << 8); taker = 0; }
+        } else taker = 0;
+    }
+    if (armed) {
+        bit = 1;
+        pe = D + r_pulls;
+        for (uint8_t i = r_pull_n; i != 0; i--, pe += PULL_ENTRY_BYTES, bit <<= 1) if ((armed & bit) && !pull_has(8)) armed &= (uint8_t)~bit;
+    }
+    ST[ST_ARMED] = armed | taker;
+    return res;
+}
+/* only in a room with pulls: mapping bank 3 costs the frame */
+__attribute__((noinline)) static uint8_t pull_step(uint16_t to, uint8_t dir) {
+    ST[ST_ARMED_BEFORE] = ST[ST_ARMED];
+    map_a000(3);
+    const uint8_t r = pull_step_b3(cell_of(s_x, s_y), to, dir);
+    map_a000(1);
+    return r;
+}
+
 static uint8_t step_packed(uint8_t input) {
     last_loc = 0;
     last_loc_item = 0;
@@ -562,6 +640,11 @@ static uint8_t step_packed(uint8_t input) {
     last_exit = 0;
     last_exit_entrance = 0;
     if (input == IN_WAIT) {
+        if (r_pull_n != 0) {
+            const uint8_t p = pull_step(cell_of(s_x, s_y), IN_WAIT);
+            if (p == 0) return 0;
+            if (p == 2) { s_x = pull_x; s_y = pull_y; }
+        }
         s_turn += 1;
         return 1;
     }
@@ -602,6 +685,8 @@ static uint8_t step_packed(uint8_t input) {
             if ((D[o + 6] & BIT8[input]) && (rd16(o + 4) == 0 || !gate_open(rd16(o + 4)))) return 0;
         }
     }
+    uint8_t reel = 1;
+    if (r_pull_n != 0) { reel = pull_step(cell, input); if (reel == 0) return 0; }
     const uint8_t b = r_n_blocks ? block_at(cell) : NO_BLOCK;
     if (b != NO_BLOCK) {
         if (!(D[r_off_blocks + 1 + (uint16_t)b * BLOCK_ENTRY_BYTES + 2] & BLOCK_WALK)) return 0;
@@ -627,6 +712,11 @@ static uint8_t step_packed(uint8_t input) {
     last_open = open;
     last_exit = exit;
     last_exit_entrance = exit_entrance;
+    if (reel == 2) { /* on the trap's cell, which holds nothing (features.js refuses it) */
+        s_x = pull_x;
+        s_y = pull_y;
+        last_loc = last_loc_item = last_open = last_exit = last_exit_entrance = 0;
+    }
     return 1;
 }
 
@@ -711,11 +801,19 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
 }
+/* v0.14: the arriving room's pulls, none armed. Only in a world with pulls. */
+BANK3 static void arrive_pulls(void) {
+    ST[ST_ARMED] = 0;
+    r_pull_n = 0;
+    uint16_t q = off_pulls + 1;
+    for (uint8_t i = D[off_pulls]; i != 0; i--, q += 4) if (rd16(q) == r_walls) { r_pulls = rd16(q + 2) + 1; r_pull_n = D[r_pulls - 1]; return; }
+}
 __attribute__((noinline)) static void arrive_load(uint16_t entrance_id) {
     map_a000(2);
     arrive_load_b2(entrance_id);
     map_a000(3);
     arrive_world();
+    if (off_pulls != 0) arrive_pulls();
     map_a000(1);
 }
 BANK1 static void arrive(uint16_t entrance_id) {
@@ -829,6 +927,7 @@ static void eval_room_gates(void) {
         if (gate_open((uint16_t)g + 1)) { gate_val[b] |= m; gate_bits[b] |= m; }
     }
     gates_moved = 1;
+    if (r_pull_n != 0) pull_live = gate_open(rd16(r_pulls + 4));
 }
 
 static uint8_t cam_left; /* px of the camera's current one-cell scroll still to go */
@@ -881,6 +980,7 @@ BANK1 static void mirror_update(void) {
     DBG[DBG_PUSH_HOLD] = push_hold || cam_left;
     dbg_put16(DBG_PENDING_CROSS, pending_cross);
     DBG[DBG_HELD_PRESS] = held_press;
+    DBG[DBG_PULL_ARMED] = ST[ST_ARMED];
     DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* even: stable */
 }
 
@@ -920,7 +1020,7 @@ static uint8_t cell_look(uint8_t x, uint8_t y) {
         if ((uint8_t)(x - D[o + 1]) >= D[o + 2]) continue;
         if (D[o + 3] == KIND_GATE && D[o + 6] != 0 && !run_open(o) && !rock_broken_at(cell)) return D[o + 6];
         if (D[o + 3] == KIND_EXIT) exit = 1;
-        if (D[o + 3] == KIND_LANE) lane = D[o + 6];
+        if (D[o + 3] >= KIND_LANE) lane = D[o + 6]; /* KIND_LANE, KIND_PULL */
     }
     if (lane) return lane; /* over an exit or the entrance: the look carries what is beneath */
     if (exit) return look_exit;
@@ -950,7 +1050,7 @@ BANK2 static void build_looks(void) {
     uint16_t o = r_ov;
     for (uint8_t i = 0; i < r_n_runs; i++, o += OVERLAY_ENTRY_BYTES) {
         const uint8_t kind = D[o + 3];
-        if (kind != KIND_EXIT && kind != KIND_LANE) continue;
+        if (kind != KIND_EXIT && kind < KIND_LANE) continue; /* KIND_LANE and KIND_PULL are the last two */
         const uint8_t exit = kind == KIND_EXIT, lk = exit ? look_exit : D[o + 6];
         c = LOOKT + cell_of(D[o + 1], D[o]);
         for (uint8_t k = 0; k < D[o + 2]; k++) {
@@ -1668,6 +1768,7 @@ BANK1 static void undo_step(void) {
     s_y = s_from_y;
     for (uint8_t i = 0; i < 4; i++) ST[ST_LATCHED + i] = ST[ST_LATCHED_BEFORE + i];
     s_facing = facing_before;
+    if (r_pull_n != 0) ST[ST_ARMED] = ST[ST_ARMED_BEFORE];
     s_turn -= 1;
     mb_put32(MB_STEP, s_turn);
     if (pushed) unpush();
@@ -1847,15 +1948,16 @@ static void handle_input(void) {
         n_refusals += 1;
         /* the maze's facingAfterBump: a refused move still turns a player who has a facing */
         if (in <= IN_W && s_facing != NO_FACING) { s_facing = in; MB[MB_FACING] = s_facing; }
-        if (r_lane_token != 0) busy = 1; /* S15: the lane test is a step's last: an item in the same frame overran it (measured), so it waits one */
+        if (r_lane_token != 0 || r_pull_n != 0) busy = 1; /* S15, S17: the lane test is a step's last: an item in the same frame overran it (measured), so it waits one */
         return;
     }
     last_refused = 0;
     s_from_x = fx;
     s_from_y = fy;
-    /* v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt) */
+    /* 0.14.0: the cell the step ENDS on, a reel's too, so a WAIT can cross.
+     * v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt) */
     uint16_t cross = 0;
-    if (r_off_owner != 0 && in <= IN_W) {
+    if (r_off_owner != 0 && (s_x != fx || s_y != fy)) {
         const uint8_t m = D[r_off_owner + cell_of(s_x, s_y)];
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
@@ -1932,6 +2034,8 @@ BANK2 static uint8_t data_ok(void) {
         off_shared = rd16(0x40); /* v5 (S9): 0 = no shared world */
         off_check_items = rd16(0x42); /* v7 (S11) */
         off_armed_palettes = rd16(0x44); /* v0.13 (S15) */
+        off_pulls = rd16(0x46); /* v0.14 (S17) */
+        ST[ST_ARMED] = 0; /* a world without pulls never writes it again */
         if (bl != 0) {
             look_block_walk = D[bl];
             look_block_struck = D[bl + 1];
@@ -2090,7 +2194,7 @@ int main(void) {
         eval_room_gates(); /* the state after this frame's commands, ring and input */
         if (menu_open) { if (menu_dirty) { map_a000(2); redraw_menu(); map_a000(1); } }
         else if (!menu_stale && (in_room || rom_state == RS_EXIT_PENDING)) {
-            if (r_lane_token != 0) { /* S15: the lanes turn in the same picture as the step's sprites */
+            if (r_lane_token != 0 || r_pull_n != 0) { /* S15: the lanes (S17: the pulls' dots) turn in the same picture as the step's sprites */
                 const uint8_t was = lanes_armed;
                 lanes_now();
                 if (was != lanes_armed) lanes_palette();
