@@ -32,6 +32,7 @@ SECTIONS {
   .prg_rom_fixed : { *(.prg_rom_fixed .prg_rom_fixed.*) } >prg_rom_fixed
   .prg_bank1 : { *(.prg_bank1 .prg_bank1.*) } >prg_bank1
   .prg_bank2 : { *(.prg_bank2 .prg_bank2.*) } >prg_bank2
+  .prg_bank3 : { *(.prg_bank3 .prg_bank3.*) } >prg_bank3
 }
 INCLUDE dpcm.ld
 INCLUDE _reset.ld

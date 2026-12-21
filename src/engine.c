@@ -106,6 +106,8 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
  * $A000 for the call. Only code in the fixed bank may call it, between map_a000(2) and map_a000(1); it may call the
  * fixed bank, never bank 1. */
 #define BANK2 __attribute__((section(".prg_bank2"), noinline))
+/* 0.14.0 (S17): more cold code in PRG bank 3 (the room load's world and gate index), under the same rule as bank 2. */
+#define BANK3 __attribute__((section(".prg_bank3"), noinline))
 static void map_a000(uint8_t bank) { *(volatile uint8_t *)0x8000 = 7; *(volatile uint8_t *)0x8001 = bank; }
 static uint16_t rd16(uint16_t off) { return (uint16_t)D[off] | ((uint16_t)D[off + 1] << 8); }
 
@@ -633,10 +635,10 @@ static uint8_t cell_shut(uint8_t x, uint8_t y) {
     return 0;
 }
 
-/* v5: the arriving room's shared world, if any; nothing crossing (fixed PRG: bank 1 is full) */
+/* v5: the arriving room's shared world, if any; nothing crossing (bank 3) */
 static void arrive_world(void);
 static uint8_t rg_run, rg_k; /* the run being redrawn (0xFF none) and the next cell of it */
-__attribute__((noinline)) static void arrive_world(void) {
+BANK3 static void arrive_world(void) {
     r_off_members = r_off_owner = 0;
     pending_cross = exit_after_cross = loc_after_cross = 0;
     open_n = 0;
@@ -709,10 +711,15 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
 }
-__attribute__((noinline)) static void arrive_load(uint16_t entrance_id) { map_a000(2); arrive_load_b2(entrance_id); map_a000(1); }
+__attribute__((noinline)) static void arrive_load(uint16_t entrance_id) {
+    map_a000(2);
+    arrive_load_b2(entrance_id);
+    map_a000(3);
+    arrive_world();
+    map_a000(1);
+}
 BANK1 static void arrive(uint16_t entrance_id) {
     arrive_load(entrance_id);
-    arrive_world();
     after_step(AFTER_ARRIVE); /* a latch stood on at arrival latches at once; the tokens; btn_down (its dirty marks are dropped below) */
     if (token_count != 0 && r_n_buttons == 0 && r_n_openers == 0) clear_tokens(); /* a room without either holds no token */
     dirty_n = 0;
@@ -764,7 +771,7 @@ static uint8_t gates_host[32]; /* the HOST_GATES bits the answers were computed 
 #define gate_ent (ST + 0x2A0)
 #define dist_g (ST + 0x4A0)
 static uint8_t room_dist_n;
-static void index_room_gates(void) {
+BANK3 static void index_room_gates(void) {
     const uint8_t n = r_n_runs;
     const uint8_t *e = &D[r_ov];
     uint8_t ng = 0, nd = 0;
@@ -811,7 +818,7 @@ static void eval_room_gates(void) {
         if (any) gates_moved = 1;
         return;
     }
-    if (gates_room != s_room || room_gates_n == 0) index_room_gates(); /* the overlay is the room's: indexed once */
+    if (gates_room != s_room || room_gates_n == 0) { map_a000(3); index_room_gates(); map_a000(1); } /* the overlay is the room's: indexed once */
     gates_dirty = 0;
     tokens_dirty = 0;
     gates_room = s_room;
@@ -1004,7 +1011,14 @@ static uint8_t scan_k, rl_stale;
 static void draw_room(void);
 static uint8_t cam_dir, cam_phase;  /* the scroll under way; stream parts still to queue */
 static int16_t scr_x, scr_y;        /* the linear scroll position */
-static uint8_t ring_row(int8_t y) { uint8_t r = (uint8_t)(y + 1); while (r >= 15) r -= 15; return r; }
+static uint8_t ring_row(int8_t y) {
+    /* not `while (r >= 15) r -= 15`: the compiler turns that into a library division */
+    uint8_t r = (uint8_t)(y + 1);
+    if (r >= 60) r -= 60;
+    if (r >= 30) r -= 30;
+    if (r >= 15) r -= 15;
+    return r;
+}
 static uint8_t table_at(int8_t x, int8_t y) {
     return (x < 0 || y < 0 || x >= (int8_t)r_width || y >= (int8_t)r_height) ? 0 : LOOKT[cell_of((uint8_t)x, (uint8_t)y)];
 }
@@ -1026,7 +1040,9 @@ static void apply_scroll(void) {
     scr_x = x; scr_y = y;
     rl_stale = 1;
     uint16_t sy = (uint16_t)y;
-    while (sy >= 240) sy -= 240;
+    if (sy >= 960) sy -= 960;
+    if (sy >= 480) sy -= 480;
+    if (sy >= 240) sy -= 240;
     scroll((uint16_t)x & 511, sy);
 }
 static uint8_t vu_k, vu_first;
@@ -1126,13 +1142,9 @@ static uint8_t camera_tick(void) {
 }
 
 BANK2 static void draw_room_b2(void) {
-    vram_upd[0] = NT_UPD_EOF;
-    ppu_off();
     lanes_now();
     lanes_palette();
     menu_stale = 0;
-    gates_dirty = 1;
-    eval_room_gates();
     build_looks();
     cam_x = cam_goal(s_x, r_width, 15);
     cam_y = cam_goal(s_y, r_height, 14);
@@ -1186,7 +1198,15 @@ BANK2 static void draw_room_b2(void) {
     ppu_on_all();
     prev_pad = pad_poll(0);
 }
-__attribute__((noinline)) static void draw_room(void) { map_a000(2); draw_room_b2(); map_a000(1); }
+__attribute__((noinline)) static void draw_room(void) {
+    vram_upd[0] = NT_UPD_EOF;
+    ppu_off();
+    gates_dirty = 1;
+    eval_room_gates(); /* maps bank 3 for the gate index, so not from bank 2 */
+    map_a000(2);
+    draw_room_b2();
+    map_a000(1);
+}
 
 /* Queue one 16x16 block for the next vblank (neslib's update buffer): its 2 x 2 tiles at (tx, ty) and its attribute
  * quadrant. look 0 = blank (tile 0, sub-palette 0). VRAM_UPD_CELLS is 1: one block a frame, whoever asks. */
