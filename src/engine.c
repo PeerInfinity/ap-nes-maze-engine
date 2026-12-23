@@ -66,7 +66,8 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define D data_slot
 
 #define APMZ_HEADER_BYTES 64
-#define ROOM_ENTRY_BYTES 8
+#define REGION_ENTRY_BYTES 3 /* v8: u8 bank, u16 the room's record in it */
+#define ART_SET_HEAD_BYTES 48 /* v8: 32 palette bytes, then the 16 bg ones while the lanes are armed; then the metatiles */
 #define METATILE_ENTRY_BYTES 5
 #define CHR_TILE_BYTES 16
 #define OVERLAY_ENTRY_BYTES 8 /* u8 y, u8 x, u8 len, u8 kind, u16 arg, u16 arg2 */
@@ -78,7 +79,6 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define KIND_ENTRY 5 /* v5 (S9): an entry gate: arg = gate id (0 = no entry at all), arg2 = the moves it stands on (bit d) */
 #define KIND_OPEN 6 /* v7 (S11): stepping onto the cell opened its obstacle: arg = the check to report */
 #define KIND_LANE 7 /* v0.13 (S15): an arrow trap's lane: arg = the token, + 256 = armed while it is NOT held; arg2 = the look */
-#define ROOM_EXT_BYTES 6
 #define ROCK_HEAD_BYTES 6 /* u16 at, u8 through_mask, u8 n_stances, v7 u16 check */
 #define ACTION_ENTRY_BYTES 5
 #define NO_FACING 0xFF
@@ -108,22 +108,25 @@ extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld)
 #define BANK2 __attribute__((section(".prg_bank2"), noinline))
 /* 0.14.0 (S17): more cold code in PRG bank 3 (the room load's world and gate index), under the same rule as bank 2. */
 #define BANK3 __attribute__((section(".prg_bank3"), noinline))
-static void map_a000(uint8_t bank) { *(volatile uint8_t *)0x8000 = 7; *(volatile uint8_t *)0x8001 = bank; }
+static void map_a000(uint8_t bank) { *(volatile uint8_t *)0x8000 = 7; *(volatile uint8_t *)0x8001 = (uint8_t)(DATA_BANKS - 1 + bank); }
+/* 0.17.0 (v8): the data bank at $8000. Every bank starts with the same common tables (all a step reads that is not the room's);
+ * a room lies in one bank, mapped when it loads and until the next load. Bank 0 also has what only a load reads. */
+static void map_data(uint8_t bank) { *(volatile uint8_t *)0x8000 = 6; *(volatile uint8_t *)0x8001 = bank; }
 static uint16_t rd16(uint16_t off) { return (uint16_t)D[off] | ((uint16_t)D[off + 1] << 8); }
 
 /* header fields, read once at boot */
 static uint16_t room_count, item_count, location_count, entrance_count, gate_count;
 static uint16_t start_entrance, goal_item;
-static uint16_t off_rooms, off_entrances, off_gates, off_bytecode;
+static uint16_t off_regions, off_entrances, off_gates, off_bytecode;
 /* the art (v2 header 0x20..0x31) */
-static uint16_t off_palettes, off_metatiles, off_chr, chr_tiles, off_item_looks, off_loc_looks;
+static uint16_t off_art, art_set_bytes, off_chr, chr_tiles, off_item_looks, off_loc_looks;
+static uint16_t art_at;            /* v8: the art set in use (use_art) */
+static uint8_t r_art, menu_art;    /* v8: the room's set, the pause menu's */
 static uint8_t look_count, look_floor, look_wall, look_exit, look_entrance, look_player;
 /* v3 (S7): the item actions */
 static uint8_t action_names;     /* header 0x32: the world's distinct action ids; 0 = no item actions anywhere */
-static uint16_t off_room_ext;    /* header 0x34 */
 static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S W (0 = look_player) */
 /* v4 (S8): blocks, sinks, buttons (header 0x3C, 0x3E) */
-#define ROOM_BLOCKS_BYTES 8
 #define BLOCK_ENTRY_BYTES 4
 #define BUTTON_ENTRY_BYTES 7
 #define OPENER_ENTRY_BYTES 8 /* v7: u16 stand, u16 gate, u8 token, u8 event item, u16 check */
@@ -134,7 +137,7 @@ static uint8_t look_facing[4];   /* header 0x36: the player's look facing N E S 
 #define MAX_ROOM_BUTTONS 32
 #define NO_CELL 0xFFFF
 #define NO_BLOCK 0xFF
-static uint16_t off_room_blocks, off_token_gates; /* 0 = no room has one */
+static uint16_t off_token_gates; /* 0 = no room has one */
 static uint8_t token_count;
 static uint8_t look_block_walk, look_block_struck, look_button_up, look_button_down;
 static uint16_t r_off_blocks, r_off_buttons, r_off_sinks;
@@ -165,7 +168,6 @@ static uint8_t item_first;   /* S11: this frame applied that item: a press is he
 static uint8_t btn_down[4];  /* bit i = button i drawn down */
 /* v0.13 (S15): the room's arrow traps: one group a room (the converter refuses more): its token (0 = no trap), 1 = armed
  * while the token is NOT held, and whether the lanes are drawn armed */
-static uint16_t off_armed_palettes; /* header 0x44: the 16 bg palette bytes while armed; 0 = no room has a trap */
 static uint8_t r_lane_token, r_lane_unless, lanes_armed;
 /* 0.14.0 (S17): pulls (LavaTraps; packedStepper.js pullStep). Header 0x46 = off_pulls: u8 n, n x (u16 the room's walls
  * offset, u16 its table); 0 = no room has a pull. A table: u8 traps, traps x PULL_ENTRY (u16 cell, u8 x, u8 y, u16 gate,
@@ -177,12 +179,11 @@ static uint8_t r_lane_token, r_lane_unless, lanes_armed;
 #define KIND_PULL 8
 #define ST_ARMED 0x38
 #define ST_ARMED_BEFORE 0x39
-static uint16_t off_pulls, r_pulls;
+static uint16_t r_pulls;
 static uint8_t r_pull_n, pull_live;
 /* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
  * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
  * to and the exit the same step landed on (raised once the crossing is answered). */
-static uint16_t off_shared;
 static uint16_t r_off_members, r_off_owner;
 static uint16_t pending_cross, exit_after_cross, exit_after_cross_entrance;
 static uint16_t loc_after_cross; /* v5: the location a crossing step landed on, checked when the crossing is answered */
@@ -312,7 +313,7 @@ static uint8_t gate_open(uint16_t gate_id) {
     return eval_bytecode(off_bytecode + rd16(off_gates + (uint16_t)(gate_id - 1) * 2));
 }
 
-static uint16_t room_entry(uint16_t room) { return off_rooms + (uint16_t)(room - 1) * ROOM_ENTRY_BYTES; }
+static uint8_t r_entrance_x, r_entrance_y; /* the room's own entrance cell */
 
 static const int8_t DX[4] = {0, 1, 0, -1};
 static const int8_t DY[4] = {-1, 0, 1, 0};
@@ -323,7 +324,7 @@ static uint8_t broken_bit(uint8_t i) { return (s_broken[i >> 3] >> (i & 7)) & 1;
  * (broken_cells), rebuilt in one overlay pass when a strike breaks something and cleared at ARRIVE: the door redraw
  * and the gate pass ask it for every gate, and an overlay walk per ask overran the frame (measured, S7). */
 static uint16_t rock_off[32];
-static uint8_t r_height;
+static uint8_t r_height, r_width;
 static uint16_t r_ov, r_walls; /* the room's overlay runs (first), walls */
 static uint8_t r_n_runs;
 #define CELL_BIT(set, c) (((set)[(c) >> 3] & BIT8[(uint8_t)(c) & 7]) != 0)
@@ -331,7 +332,7 @@ static uint8_t r_n_runs;
 static uint16_t run_at(uint8_t i) { return r_ov + (uint16_t)i * OVERLAY_ENTRY_BYTES; }
 static uint16_t cell_of(uint8_t x, uint8_t y) { return ROWOFF[y] + x; }
 static void clear_broken_cells(void) {
-    const uint16_t nb = (uint16_t)(ROWOFF[r_height - 1] + D[room_entry(s_room)] + 7) >> 3;
+    const uint16_t nb = (uint16_t)(ROWOFF[r_height - 1] + r_width + 7) >> 3;
     for (uint16_t b = 0; b < nb; b++) broken_cells[b] = 0;
 }
 static uint8_t rock_first, rock_span; /* 0.16.0: the overlay runs from the room's first rock run to its last (arrive_load_b2) */
@@ -361,7 +362,6 @@ static void mark_dirty(uint16_t cell) {
 static uint8_t gates_dirty;
 static uint8_t gates_moved; /* a gate's answer may have changed since the last scan */
 static uint8_t tokens_dirty; /* v4: a token changed: the token gates are evaluated again (eval_room_gates) */
-static uint8_t r_width;
 static uint16_t r_player_cell; /* the room's width and the player's cell, set by after_step's caller paths */
 /*
  * The maze's noteLatches, then the tokens, then the buttons whose look changed (a redraw). One pass: a button is
@@ -498,10 +498,10 @@ __attribute__((noinline)) static uint8_t in_armed_lane(void) {
 }
 /* the lanes as the tokens in inv[] have them now (after a step, an item, STAY) */
 static void lanes_now(void) {
-    if (r_pull_n != 0) { lanes_armed = pull_live && off_armed_palettes != 0; return; }
+    if (r_pull_n != 0) { lanes_armed = pull_live; return; }
     lanes_armed = r_lane_token != 0 && (inv[item_count + r_lane_token] != 0) != r_lane_unless;
 }
-static void lanes_palette(void) { pal_bg(D + (lanes_armed ? off_armed_palettes : off_palettes)); }
+static void lanes_palette(void) { pal_bg(D + art_at + (lanes_armed ? 32 : 0)); }
 
 /* the room's action k (k < r_n_actions) */
 static uint16_t action_entry(uint8_t k) { return r_off_actions + (uint16_t)k * ACTION_ENTRY_BYTES; }
@@ -740,105 +740,84 @@ static uint8_t cell_shut(uint8_t x, uint8_t y) {
     return 0;
 }
 
-/* v5: the arriving room's shared world, if any; nothing crossing (bank 3) */
-static void arrive_world(void);
 static uint8_t rg_run, rg_k; /* the run being redrawn (0xFF none) and the next cell of it */
-BANK3 static void arrive_world(void) {
-    r_off_members = r_off_owner = 0;
-    pending_cross = exit_after_cross = loc_after_cross = 0;
-    open_n = 0;
-    if (off_shared != 0) {
-        const uint8_t w = D[off_shared + s_room - 1];
-        if (w != 0) {
-            const uint16_t o = rd16(off_shared + room_count + 1 + (uint16_t)(w - 1) * 2);
-            r_off_members = o + 1;
-            r_off_owner = o + 1 + (uint16_t)D[o] * 2;
-        }
-    }
-}
 
 /* ---- packedStepper.js arrive, transcribed (turn is kept) ---- */
 /* v0.11 (S11): the room load's tables are cold code (the screen is off): bank 2, called through arrive_load */
 BANK2 static void arrive_load_b2(uint16_t entrance_id) {
+    map_data(0); /* the entrance and region tables */
     const uint16_t e = off_entrances + (uint16_t)(entrance_id - 1) * ENTRANCE_ENTRY_BYTES;
     s_room = rd16(e);
     s_x = D[e + 2];
     s_y = D[e + 3];
+    const uint16_t g = off_regions + (uint16_t)(s_room - 1) * REGION_ENTRY_BYTES;
+    const uint16_t re = rd16(g + 1);
+    map_data(D[g]); /* the room's bank, until the next load */
+    r_width = D[re]; r_height = D[re + 1];
+    r_entrance_x = D[re + 2]; r_entrance_y = D[re + 3];
+    r_walls = rd16(re + 4);
+    r_ov = rd16(re + 6) + 1;
+    r_n_runs = D[r_ov - 1];
+    r_art = D[re + 8];
+    s_facing = D[re + 9];
+    r_n_actions = D[re + 10];
+    r_off_actions = rd16(re + 12);
+    r_off_rocks = rd16(re + 14);
+    r_off_blocks = rd16(re + 16);
+    r_off_buttons = rd16(re + 18);
+    r_off_sinks = rd16(re + 20);
+    r_off_openers = rd16(re + 22);
+    r_off_members = r_off_owner = 0;
     {
-        const uint16_t re = room_entry(s_room);
-        r_width = D[re]; r_height = D[re + 1];
-        r_walls = rd16(re + 4);
-        r_ov = rd16(re + 6) + 1;
-        r_n_runs = D[r_ov - 1];
+        const uint16_t o = rd16(re + 24);
+        if (o != 0) { r_off_members = o + 1; r_off_owner = o + 1 + (uint16_t)D[o] * 2; }
+    }
+    pending_cross = exit_after_cross = loc_after_cross = 0;
+    open_n = 0;
+    /* v0.14: the room's pulls, none armed */
+    r_pulls = rd16(re + 26);
+    r_pull_n = r_pulls ? D[r_pulls++] : 0;
+    ST[ST_ARMED] = 0;
+    {
         uint16_t c = 0;
         for (uint8_t y = 0; y < r_height; y++, c += r_width) ROWOFF[y] = c;
         uint8_t i = 0;
         for (uint8_t y = 0; y <= r_height; y++) { while (i < r_n_runs && D[run_at(i)] < y) i++; row_first[y] = i; }
         rg_run = 0xFF;
-        r_lane_token = 0;
-        if (off_armed_palettes != 0) {
-            for (i = 0; i < r_n_runs; i++) if (D[run_at(i) + 3] == KIND_LANE) { r_lane_token = D[run_at(i) + 4]; r_lane_unless = D[run_at(i) + 5]; break; }
-        }
     }
     for (uint8_t b = 0; b < 4; b++) s_broken[b] = 0;
-    s_facing = NO_FACING;
-    r_n_actions = 0;
-    r_off_actions = 0;
-    r_off_rocks = 0;
-    r_n_rocks = 0;
-    if (action_names != 0 && off_room_ext != 0) {
-        const uint16_t x = off_room_ext + (uint16_t)(s_room - 1) * ROOM_EXT_BYTES;
-        s_facing = D[x];
-        r_n_actions = D[x + 1];
-        r_off_actions = rd16(x + 2);
-        r_off_rocks = rd16(x + 4);
-        r_n_rocks = r_off_rocks ? D[r_off_rocks] : 0;
-        if (r_n_rocks > 32) r_n_rocks = 32; /* packWorld refuses more (MAX_ROOM_ROCKS) */
+    r_n_rocks = r_off_rocks ? D[r_off_rocks] : 0;
+    if (r_n_rocks > 32) r_n_rocks = 32; /* packWorld refuses more (MAX_ROOM_ROCKS) */
+    {
         uint16_t q = r_off_rocks + 1;
         for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += ROCK_HEAD_BYTES + (uint16_t)D[q + 3] * 4; }
     }
     rock_first = rock_span = 0;
-    if (r_n_rocks) {
-        clear_broken_cells();
-        /* 0.16.0: a strike in a big room walked all its runs (238 in the fullest: a third of a frame) for its few rocks */
+    if (r_n_rocks) clear_broken_cells();
+    r_lane_token = 0;
+    {
+        /* the room's trap group, and 0.16.0's rock runs: a strike in a big room walked all its runs (238 in the fullest: a
+         * third of a frame) for its few rocks */
         const uint8_t *q = &D[r_ov];
         for (uint8_t i = 0; i < r_n_runs; i++, q += OVERLAY_ENTRY_BYTES) {
+            if (q[3] == KIND_LANE) { r_lane_token = q[4]; r_lane_unless = q[5]; }
             if (q[3] != KIND_ROCK) continue;
             if (rock_span == 0) rock_first = i;
             rock_span = (uint8_t)(i - rock_first + 1);
         }
     }
     /* v4: the room's blocks where it lays them, nothing latched, nothing to redraw (draw_room draws it all) */
-    r_off_blocks = r_off_buttons = r_off_sinks = r_off_openers = 0;
-    r_n_blocks = r_n_buttons = r_n_openers = 0;
-    if (off_room_blocks != 0) {
-        const uint16_t x = off_room_blocks + (uint16_t)(s_room - 1) * ROOM_BLOCKS_BYTES;
-        r_off_blocks = rd16(x);
-        r_off_buttons = rd16(x + 2);
-        r_off_sinks = rd16(x + 4);
-        r_off_openers = rd16(x + 6);
-        r_n_openers = r_off_openers ? D[r_off_openers] : 0; /* packWorld: buttons and locks at most 32 together */
-        r_n_blocks = r_off_blocks ? D[r_off_blocks] : 0;
-        r_n_buttons = r_off_buttons ? D[r_off_buttons] : 0;
-        if (r_n_blocks > MAX_ROOM_BLOCKS) r_n_blocks = MAX_ROOM_BLOCKS;   /* packWorld refuses more */
-        if (r_n_buttons > MAX_ROOM_BUTTONS) r_n_buttons = MAX_ROOM_BUTTONS;
-    }
+    r_n_openers = r_off_openers ? D[r_off_openers] : 0; /* packWorld: buttons and locks at most 32 together */
+    r_n_blocks = r_off_blocks ? D[r_off_blocks] : 0;
+    r_n_buttons = r_off_buttons ? D[r_off_buttons] : 0;
+    if (r_n_blocks > MAX_ROOM_BLOCKS) r_n_blocks = MAX_ROOM_BLOCKS;   /* packWorld refuses more */
+    if (r_n_buttons > MAX_ROOM_BUTTONS) r_n_buttons = MAX_ROOM_BUTTONS;
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
-}
-/* v0.14: the arriving room's pulls, none armed. Only in a world with pulls. */
-BANK3 static void arrive_pulls(void) {
-    ST[ST_ARMED] = 0;
-    r_pull_n = 0;
-    uint16_t q = off_pulls + 1;
-    for (uint8_t i = D[off_pulls]; i != 0; i--, q += 4) if (rd16(q) == r_walls) { r_pulls = rd16(q + 2) + 1; r_pull_n = D[r_pulls - 1]; return; }
 }
 __attribute__((noinline)) static void arrive_load(uint16_t entrance_id) {
     map_a000(2);
     arrive_load_b2(entrance_id);
-    map_a000(3);
-    arrive_world();
-    if (off_pulls != 0) arrive_pulls();
     map_a000(1);
 }
 BANK1 static void arrive(uint16_t entrance_id) {
@@ -1049,8 +1028,7 @@ static uint8_t cell_look(uint8_t x, uint8_t y) {
     }
     if (lane) return lane; /* over an exit or the entrance: the look carries what is beneath */
     if (exit) return look_exit;
-    const uint16_t re = room_entry(s_room);
-    if (x == D[re + 2] && y == D[re + 3]) return look_entrance;
+    if (x == r_entrance_x && y == r_entrance_y) return look_entrance;
     return look_floor;
 }
 
@@ -1069,8 +1047,7 @@ BANK2 static void build_looks(void) {
         n -= 8;
     }
     if (n) { uint8_t b = *w; for (uint8_t i = 0; i < (uint8_t)n; i++) { t[i] = (b & 1) ? lw : lf; b >>= 1; } }
-    const uint16_t re = room_entry(s_room);
-    uint8_t *c = LOOKT + cell_of(D[re + 2], D[re + 3]);
+    uint8_t *c = LOOKT + cell_of(r_entrance_x, r_entrance_y);
     if (*c != lw) *c = look_entrance;
     uint16_t o = r_ov;
     for (uint8_t i = 0; i < r_n_runs; i++, o += OVERLAY_ENTRY_BYTES) {
@@ -1267,7 +1244,17 @@ static uint8_t camera_tick(void) {
     return used;
 }
 
+/* v8: the art set the looks are drawn with from now on: its metatiles; its palettes are the caller's to load */
+BANK2 static void use_art(uint8_t set) {
+    uint16_t o = off_art;
+    for (; set != 0; set--) o += art_set_bytes;
+    art_at = o;
+    const uint8_t *m = D + o + ART_SET_HEAD_BYTES - 1; /* looks count from 1 */
+    for (uint8_t k = 0; k < 5; k++, m += look_count) mt[k] = m;
+}
 BANK2 static void draw_room_b2(void) {
+    use_art(r_art);
+    pal_spr(D + art_at + 16);
     lanes_now();
     lanes_palette();
     menu_stale = 0;
@@ -1603,6 +1590,7 @@ BANK2 static void put_menu_look(uint8_t tx, uint8_t ty, uint8_t look) {
 BANK2 static void open_menu(void) {
     menu_open = 1;
     vram_upd[0] = NT_UPD_EOF; /* no door cell lands on the menu */
+    use_art(menu_art);
     ppu_off();
     scroll(0, 0); /* the menu is never scrolled; closing it (draw_room) sets the room's scroll again */
     vram_adr(NAMETABLE_A);
@@ -1626,7 +1614,7 @@ BANK2 static void open_menu(void) {
     }
     vram_adr(NAMETABLE_A + 960);
     vram_write(attr_buf, 64);
-    pal_bg(D + off_palettes + 16);
+    pal_bg(D + art_at + 16);
     menu_dirty = 0;
     menu_stale = 1;
     ppu_on_all();
@@ -2000,7 +1988,9 @@ static void handle_input(void) {
      * v5: a step onto a cell another member of the room's shared world owns is a CROSSING (packedStepper.js crossAt) */
     uint16_t cross = 0;
     if (r_off_owner != 0 && (s_x != fx || s_y != fy)) {
-        const uint8_t m = D[r_off_owner + cell_of(s_x, s_y)];
+        const uint16_t c = cell_of(s_x, s_y);
+        uint8_t m = D[r_off_owner + (c >> 1)]; /* v8: 4 bits a cell, the even one low */
+        if (c & 1) m >>= 4; else m &= 15;
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
     }
@@ -2049,42 +2039,37 @@ BANK2 static uint8_t data_ok(void) {
     gate_count = rd16(0x10);
     start_entrance = rd16(0x12);
     goal_item = rd16(0x14);
-    off_rooms = rd16(0x16);
+    off_regions = rd16(0x16);
     off_entrances = rd16(0x1A);
     off_gates = rd16(0x1C);
     off_bytecode = rd16(0x1E);
-    off_palettes = rd16(0x20);
-    off_metatiles = rd16(0x22);
+    off_art = rd16(0x20);
+    art_set_bytes = rd16(0x22);
     off_chr = rd16(0x24);
     chr_tiles = rd16(0x26);
     off_item_looks = rd16(0x28);
     off_loc_looks = rd16(0x2A);
     look_count = D[0x2C];
-    for (uint8_t k = 0; k < 5; k++) mt[k] = D + off_metatiles + (uint16_t)k * look_count - 1;
+    menu_art = D[0x35];
+    use_art(0);
     look_floor = D[0x2D];
     look_wall = D[0x2E];
     look_exit = D[0x2F];
     look_entrance = D[0x30];
     look_player = D[0x31];
     action_names = D[0x32];
-    off_room_ext = rd16(0x34);
     for (uint8_t f = 0; f < 4; f++) look_facing[f] = D[0x36 + f];
     off_action_menu = rd16(0x3A);
     {
         const uint16_t bl = rd16(0x3C);
         token_count = D[0x3E];
-        off_shared = rd16(0x40); /* v5 (S9): 0 = no shared world */
         off_check_items = rd16(0x42); /* v7 (S11) */
-        off_armed_palettes = rd16(0x44); /* v0.13 (S15) */
-        off_pulls = rd16(0x46); /* v0.14 (S17) */
-        ST[ST_ARMED] = 0; /* a world without pulls never writes it again */
         if (bl != 0) {
             look_block_walk = D[bl];
             look_block_struck = D[bl + 1];
             look_button_up = D[bl + 2];
             look_button_down = D[bl + 3];
-            off_room_blocks = bl + 4;
-            off_token_gates = off_room_blocks + room_count * ROOM_BLOCKS_BYTES;
+            off_token_gates = bl + 4;
         }
     }
     if (room_count == 0) { fail(ERR_NO_DATA); return 0; }
@@ -2110,10 +2095,8 @@ BANK2 static uint8_t data_ok(void) {
 static void mmc3_init(void) {
     /* The SDK's reset-fixed stub sets R6 = 0 but writes R7's value to $8000 instead of
      * $8001, so set both banks here. Code runs from the fixed $C000-$FFFF. */
-    *(volatile uint8_t *)0x8000 = 6;
-    *(volatile uint8_t *)0x8001 = DATA_SLOT_BANK;
-    *(volatile uint8_t *)0x8000 = 7;
-    *(volatile uint8_t *)0x8001 = 1;
+    map_data(0);
+    map_a000(1);
     *(volatile uint8_t *)0xA000 = 0; /* nametables A | B side by side */
     *(volatile uint8_t *)0xA001 = 0x80; /* PRG-RAM enabled, writable (spec 11) */
 }
@@ -2174,8 +2157,8 @@ int main(void) {
      * and the sprites), then its 32 palette bytes */
     vram_adr(0x0000);
     vram_write(D + off_chr, chr_tiles * CHR_TILE_BYTES);
-    pal_bg(D + off_palettes);
-    pal_spr(D + off_palettes + 16);
+    pal_bg(D + art_at);
+    pal_spr(D + art_at + 16);
     vram_upd[0] = NT_UPD_EOF;
     set_vram_update(vram_upd);
     ppu_on_all();

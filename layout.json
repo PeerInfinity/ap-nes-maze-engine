@@ -1,12 +1,12 @@
 {
   "comment": "THE single definition of where things live in the engine image and in RAM. tools/gen-layout.mjs turns it into build/layout.h (C) and build/layout.ld (linker); tools/emit-layout.mjs copies it into build/engine.layout.json with the measured build facts. Offsets are hex strings so the file reads like the spec.",
   "engine": "ap-nes-maze-engine",
-  "engine_version": "0.16.0",
+  "engine_version": "0.17.0",
   "spec": "1.0",
-  "data_format_version": 7,
+  "data_format_version": 8,
   "features": ["walls", "moves", "rule_gates", "items_locations", "exits", "item_ring", "exit_pending", "park", "stay", "vanilla_fallback", "goal", "art", "pause_menu", "item_actions", "facing", "tall_room", "blocks", "block_sinks", "buttons", "shared_world", "entry_gates", "latch_event", "scrolling", "obstacle_events", "arrow_traps", "pulls", "struck_tokens", "starting_items"],
   "features_stubbed": ["persist"],
-  "board": { "mapper": 4, "name": "MMC3", "prg_rom_kb": 64, "chr_rom_kb": 0, "chr_ram_kb": 8, "prg_ram_kb": 8 },
+  "board": { "mapper": 4, "name": "MMC3", "prg_rom_kb": 128, "chr_rom_kb": 0, "chr_ram_kb": 8, "prg_ram_kb": 8 },
   "capabilities": { "ROM_RULES": true, "HOST_GATES": true, "VANILLA_FALLBACK": true, "REALTIME": false, "BATTERY_MAILBOX": false },
   "menu": {
     "comment": "0.6.0 (S6): the pause menu. Start opens it (PLAYING, or VANILLA in a room) and closes it; it is a flag, not a rom_state (debug mirror menu_open). The whole screen: one look per item id held (count >= 1; the data's off_item_looks, sprite looks drawn as background with the sprite palettes as the bg palettes), in item id order, no count. Slot k at tile (tile_x + (k % per_row) * pitch, tile_y + (k / per_row) * pitch); rows * per_row slots (the converter refuses a world with more item looks). While open, the d-pad and A do nothing, the ring still applies (a kind newly held appears, one slot a frame), and ARRIVE / PARK close it first. Closing redraws the room. The 0.4.0 hud strip below the room is gone. 0.7.0 (S7, the maintainer 2026-12-14 bdd7c58b / 58f0a8b1 / c99a6f27), in a room with item actions: grouped. The entries (this room's actions usable now, each its icon item's look from the data's off_action_menu, in action name order) from slot 0, ceil(actions / per_row) rows of them; Wait (the data's wait look) first on the next row; the other held items from the row after (an icon item is not repeated while its action is listed). A > marker (the data's marker look) sits in the 2-tile gap left of the selected entry. The d-pad moves it over the entries (left/up previous, right/down next, cyclic) and moving it IS the selection; Select = next; A and B do nothing; Start closes. The marker moves through the one-cell-a-frame vblank path (old blanked, new drawn).",
@@ -15,8 +15,8 @@
   "ring_slots": 16,
   "tick_hz": 60,
   "boot_wait_frames": 60,
-  "data_slot": { "prg_bank_8k": 0, "cpu_addr": "0x8000", "prg_offset": "0x0000", "max_size": "0x2000" },
-  "header_slot": { "cpu_addr": "0xC000", "prg_offset": "0xC000", "size": "0x40" },
+  "data_slot": { "prg_bank_8k": 0, "banks": 11, "cpu_addr": "0x8000", "prg_offset": "0x0000", "max_size": "0x16000" },
+  "header_slot": { "cpu_addr": "0xC000", "prg_offset": "0x1C000", "size": "0x40" },
   "mailbox": {
     "space": 1,
     "offset": "0x0000",
