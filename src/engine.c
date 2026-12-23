@@ -334,10 +334,11 @@ static void clear_broken_cells(void) {
     const uint16_t nb = (uint16_t)(ROWOFF[r_height - 1] + D[room_entry(s_room)] + 7) >> 3;
     for (uint16_t b = 0; b < nb; b++) broken_cells[b] = 0;
 }
+static uint8_t rock_first, rock_span; /* 0.16.0: the overlay runs from the room's first rock run to its last (arrive_load_b2) */
 /* the broken rocks' cells into broken_cells: a use only adds to them (a rock never mends inside a visit) */
 BANK1 static void add_broken_cells(void) {
-    const uint8_t *e = &D[r_ov]; /* a pointer, not run_at(i): a lane's runs are read past here too (S15, measured) */
-    for (uint8_t i = r_n_runs; i != 0; i--, e += OVERLAY_ENTRY_BYTES) {
+    const uint8_t *e = &D[run_at(rock_first)]; /* a pointer, not run_at(i): a lane's runs are read past here too (S15, measured) */
+    for (uint8_t i = rock_span; i != 0; i--, e += OVERLAY_ENTRY_BYTES) {
         if (e[3] != KIND_ROCK) continue;
         if (e[4] >= 32 || !broken_bit(e[4])) continue;
         uint16_t c = cell_of(e[1], e[0]);
@@ -796,7 +797,17 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
         uint16_t q = r_off_rocks + 1;
         for (uint8_t r = 0; r < r_n_rocks; r++) { rock_off[r] = q; q += ROCK_HEAD_BYTES + (uint16_t)D[q + 3] * 4; }
     }
-    if (r_n_rocks) clear_broken_cells();
+    rock_first = rock_span = 0;
+    if (r_n_rocks) {
+        clear_broken_cells();
+        /* 0.16.0: a strike in a big room walked all its runs (238 in the fullest: a third of a frame) for its few rocks */
+        const uint8_t *q = &D[r_ov];
+        for (uint8_t i = 0; i < r_n_runs; i++, q += OVERLAY_ENTRY_BYTES) {
+            if (q[3] != KIND_ROCK) continue;
+            if (rock_span == 0) rock_first = i;
+            rock_span = (uint8_t)(i - rock_first + 1);
+        }
+    }
     /* v4: the room's blocks where it lays them, nothing latched, nothing to redraw (draw_room draws it all) */
     r_off_blocks = r_off_buttons = r_off_sinks = r_off_openers = 0;
     r_n_blocks = r_n_buttons = r_n_openers = 0;
@@ -1737,6 +1748,13 @@ static void grant(uint16_t item) {
     check_goal();
 }
 
+/* the world's starting items (header 0x33: how many, one id byte each, right after the item table). VANILLA only: a
+ * host sends them itself, through the ring (spec 6.3) */
+BANK1 static void start_items(void) {
+    const uint8_t *p = D + rd16(0x18) + item_count;
+    for (uint8_t n = D[0x33]; n != 0; n--) grant(*p++);
+}
+
 /* engineArrive: refuses an id outside 1..entrance_count (returns 0). */
 BANK1 static uint8_t engine_arrive(uint16_t entrance_id) {
     if (entrance_id < 1 || entrance_id > entrance_count) return 0;
@@ -2175,6 +2193,7 @@ int main(void) {
             vanilla = 1;
             gate_mode = GATE_MODE_ROM_RULES;
             set_state(RS_VANILLA);
+            start_items();
             engine_arrive(start_entrance);
             break;
         }

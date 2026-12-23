@@ -5,7 +5,7 @@ AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty hole
 converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.15 (S20).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.16 (S22).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -98,7 +98,7 @@ a frame later. A gate change is scanned 24 runs a frame and repainted one visibl
 Data v6: u16 cells, the overlay as runs of equal entries along a row, the metatile table by column. The debug mirror's
 `blocks` moved to 0x174 (16 x u16). PRG is 64 KiB: the cold code (data check, menu, room draw) is in bank 2, mapped
 over bank 1 at $A000 for the call; banks 3-5 are empty; the header slot's PRG offset is 0xC000.
-The converter sets the size limit (1,200 cells, 64 a side); the engine's tables end at 4,096 cells, 255 runs.
+The converter sets the size limit (1,200 cells, 64 a side; from 0.16.0 3,480); the engine's tables end at 4,096 cells, 255 runs.
 
 **v0.11 (S11, APMZ v7): opened obstacles** (⚖ the maintainer 2026-12-16 248d671d, 1b6adaa2, c62a4131). A step reports
 what it opened as a location check that has no cell: a rock it broke, a latching button it latched, a key-side lock (the
@@ -145,6 +145,14 @@ both; a refused use puts the rocks, the blocks and the tokens back. A rope or po
 rock and its gate do it. To keep a use in its frame it is one pass over
 the footprint for rocks and blocks, it only adds the cells it broke, and an item that no button names skips the token pass. The
 fullest step measured in a level with a rope or a pole, with no host, takes 89 % of a frame (0.14.0: over one frame).
+
+**v0.16 (S22, APMZ v7 still): starting items, and faster strikes in big rooms** (⚖ the maintainer 2026-12-23). The data may
+carry the items the player starts with: header byte 0x33 says how many, and that many item ids (one byte each, an id as often
+as it is held) follow the item table. The ROM grants them once, before the first room loads, and only when no host answers at
+power-on or Reset (VANILLA): a host sends them itself through the ring. A world without starting items has 0 there, as before.
+An older engine would ignore the list without a word, so the feature `starting_items` and the version say who reads it.
+A strike marks the cells of the rocks it broke; it now walks only the overlay runs between the room's first rock and its last,
+found when the room loads.
 
 ## Files
 
