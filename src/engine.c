@@ -166,6 +166,7 @@ static uint8_t held_press, held_b;
 static uint8_t item_due;     /* S11: an item waited out a step or a scroll: it goes before the next step */
 static uint8_t item_first;   /* S11: this frame applied that item: a press is held for the next frame */
 static uint8_t btn_down[4];  /* bit i = button i drawn down */
+static uint8_t tokens_stale; /* 0.17.0: the tokens must be worked out again though no button moved: another room, a latch taken back (STAY) */
 /* v0.13 (S15): the room's arrow traps: one group a room (the converter refuses more): its token (0 = no trap), 1 = armed
  * while the token is NOT held, and whether the lanes are drawn armed */
 static uint8_t r_lane_token, r_lane_unless, lanes_armed;
@@ -185,6 +186,7 @@ static uint8_t r_pull_n, pull_live;
  * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
  * to and the exit the same step landed on (raised once the crossing is answered). */
 static uint16_t r_off_members, r_off_owner;
+static uint8_t r_owner_bytes; /* v8: the shared world has over 15 members: its owner map is a byte a cell */
 static uint16_t pending_cross, exit_after_cross, exit_after_cross_entrance;
 static uint16_t loc_after_cross; /* v5: the location a crossing step landed on, checked when the crossing is answered */
 static void take_exit(uint16_t exit, uint16_t entrance);
@@ -221,6 +223,13 @@ static uint16_t r_off_actions, r_off_rocks;
 static uint8_t r_n_rocks;
 static uint32_t s_turn;
 static uint8_t inv[256]; /* counts[itemId], index 0 unused */
+/* 0.17.0: every write of a count goes through here, so the mirror's copy is written when a count changes and not every frame
+ * (a big world's ids took 9 % of it). The mirror is odd from here to the end of the pass (mirror_update). Boot zeroes both. */
+__attribute__((noinline)) static void set_count(uint8_t id, uint8_t v) {
+    inv[id] = v;
+    DBG[DBG_SEQ] |= 1;
+    DBG[DBG_INVENTORY + id] = v;
+}
 static uint8_t rom_state;
 static uint8_t vanilla; /* this boot is VANILLA (spec 8): no host */
 static uint8_t gate_mode;
@@ -401,7 +410,10 @@ BANK1 static void after_step(uint8_t mode) {
             down[byte] |= bit;
         }
     }
-    if (token_count != 0) {
+    /* 0.17.0: the tokens follow from the buttons down and the locks latched. btn_down is what the last pass had, and a lock
+     * latched below sets its token itself: nothing moved, nothing to do (a big world's tokens took 3 % of every step) */
+    if (token_count != 0 && (tokens_stale || down[0] != btn_down[0] || down[1] != btn_down[1] || down[2] != btn_down[2] || down[3] != btn_down[3])) {
+        tokens_stale = 0;
         for (uint8_t i = 0; i <= (token_count >> 3); i++) want[i] = 0;
         e = r_off_buttons + 1;
         for (uint8_t b = 0; b < r_n_buttons; b++, e += BUTTON_ENTRY_BYTES) {
@@ -412,10 +424,10 @@ BANK1 static void after_step(uint8_t mode) {
         for (uint8_t i = r_n_buttons; i < (uint8_t)(r_n_buttons + r_n_openers); i++, e += OPENER_ENTRY_BYTES) {
             if (ST[ST_LATCHED + (i >> 3)] & BIT8[i & 7]) want[D[e + 4] >> 3] |= BIT8[D[e + 4] & 7];
         }
-        uint8_t *held = &inv[item_count];
+        const uint8_t *held = &inv[item_count];
         for (uint8_t t = token_count; t != 0; t--) {
             const uint8_t v = (want[t >> 3] & BIT8[t & 7]) != 0;
-            if (held[t] != v) { held[t] = v; tokens_dirty = 1; }
+            if (held[t] != v) { set_count((uint8_t)(item_count + t), v); tokens_dirty = 1; }
         }
     }
     e = r_off_buttons + 1;
@@ -434,14 +446,14 @@ BANK1 static void after_step(uint8_t mode) {
         if ((ST[ST_LATCHED + (i >> 3)] & BIT8[i & 7]) || inv[D[e + 5]] != 0) continue; /* open already */
         if (!gate_open(rd16(e + 2))) continue;
         ST[ST_LATCHED + (i >> 3)] |= BIT8[i & 7];
-        const uint16_t t = item_count + D[e + 4];
-        if (!inv[t]) { inv[t] = 1; tokens_dirty = 1; }
+        const uint8_t t = (uint8_t)(item_count + D[e + 4]);
+        if (!inv[t]) { set_count(t, 1); tokens_dirty = 1; }
         note_open(rd16(e + 6));
     }
 }
 /* a room with tokens but no buttons holds none (arrive) */
 static void clear_tokens(void) {
-    for (uint16_t t = 1; t <= token_count; t++) if (inv[item_count + t]) { inv[item_count + t] = 0; gates_dirty = 1; }
+    for (uint16_t t = 1; t <= token_count; t++) if (inv[item_count + t]) { set_count((uint8_t)(item_count + t), 0); gates_dirty = 1; }
 }
 /* any gate on the cell shut (not open, no broken rock opening it) */
 static uint8_t cell_shut(uint8_t x, uint8_t y);
@@ -770,7 +782,7 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
     r_off_members = r_off_owner = 0;
     {
         const uint16_t o = rd16(re + 24);
-        if (o != 0) { r_off_members = o + 1; r_off_owner = o + 1 + (uint16_t)D[o] * 2; }
+        if (o != 0) { r_off_members = o + 1; r_off_owner = o + 1 + (uint16_t)D[o] * 2; r_owner_bytes = D[o] > 15; }
     }
     pending_cross = exit_after_cross = loc_after_cross = 0;
     open_n = 0;
@@ -814,6 +826,7 @@ BANK2 static void arrive_load_b2(uint16_t entrance_id) {
     if (r_n_buttons > MAX_ROOM_BUTTONS) r_n_buttons = MAX_ROOM_BUTTONS;
     for (uint8_t i = 0; i < MAX_ROOM_BLOCKS; i++) BLK[i] = i < r_n_blocks ? rd16(r_off_blocks + 1 + (uint16_t)i * BLOCK_ENTRY_BYTES) : NO_CELL;
     for (uint8_t i = 0; i < 4; i++) { ST[ST_LATCHED + i] = 0; btn_down[i] = 0; }
+    tokens_stale = 1;
 }
 __attribute__((noinline)) static void arrive_load(uint16_t entrance_id) {
     map_a000(2);
@@ -937,7 +950,7 @@ static void eval_room_gates(void) {
 static uint8_t cam_left; /* px of the camera's current one-cell scroll still to go */
 /* ---- the debug mirror: a seqlock, written at the end of every frame ---- */
 BANK1 static void mirror_update(void) {
-    DBG[DBG_SEQ] = DBG[DBG_SEQ] + 1; /* odd: writing */
+    DBG[DBG_SEQ] |= 1; /* odd: writing (already, when a count changed: set_count) */
     DBG[DBG_ROM_STATE] = rom_state;
     dbg_put16(DBG_ROOM, s_room);
     DBG[DBG_X] = s_x;
@@ -956,11 +969,6 @@ BANK1 static void mirror_update(void) {
     dbg_put16(DBG_ITEM_COUNT, item_count);
     for (uint8_t i = 0; i < DBG_GATE_BITS_SIZE; i++) DBG[DBG_GATE_BITS + i] = room_gates_n ? gate_bits[i] : 0;
     DBG[DBG_ROOM_GATE_N] = room_gates_n;
-    /* inv[] above item_count + token_count is never set (grant refuses item ids above item_count) and the mirror
-     * was zeroed at boot, so only 0..item_count + token_count is copied (the whole 256 every frame cost the frame, S3d).
-     * v4: the tokens too. An 8-bit index, from the top down (S15: a 16-bit one took 110 cycles an item); data_ok holds
-     * item_count + token_count at 255 or less. */
-    for (uint8_t i = (uint8_t)(item_count + token_count);; i--) { DBG[DBG_INVENTORY + i] = inv[i]; if (i == 0) break; }
     DBG[DBG_ENGINE_ERROR] = engine_error;
     DBG[DBG_GOAL] = goal;
     dbg_put16(DBG_ITEMS_PROCESSED, items_processed);
@@ -1721,7 +1729,7 @@ static void check_goal(void) {
 /* engineGrant: +1, saturating at COUNT_MAX; an id outside 1..item_count grants nothing. */
 static void grant(uint16_t item) {
     if (item >= 1 && item <= item_count && inv[item] < COUNT_MAX) {
-        inv[item] += 1; gates_dirty = 1; menu_dirty = 1;
+        set_count((uint8_t)item, (uint8_t)(inv[item] + 1)); gates_dirty = 1; menu_dirty = 1;
         /* v5: a latch's event item puts its button down (tokens, look), and S20 a rope's or a pole's. No other item does: the
          * whole pass only for a button this item names that is not down yet */
         if (s_room != 0) {
@@ -1809,6 +1817,7 @@ BANK1 static void undo_step(void) {
     marked_loc = 0;
     if (marked_any) loc_seq += 1; /* the bits changed: the host reads them again */
     open_n = 0;
+    tokens_stale = 1; /* a lock's latch was put back above */
     after_step(AFTER_TOKENS); /* v4: the stance changed, so the tokens do; not a step: nothing latches */
 }
 
@@ -1989,8 +1998,8 @@ static void handle_input(void) {
     uint16_t cross = 0;
     if (r_off_owner != 0 && (s_x != fx || s_y != fy)) {
         const uint16_t c = cell_of(s_x, s_y);
-        uint8_t m = D[r_off_owner + (c >> 1)]; /* v8: 4 bits a cell, the even one low */
-        if (c & 1) m >>= 4; else m &= 15;
+        uint8_t m = D[r_off_owner + (r_owner_bytes ? c : c >> 1)]; /* v8: 4 bits a cell, the even one low; or a byte */
+        if (!r_owner_bytes) { if (c & 1) m >>= 4; else m &= 15; }
         if (m != 0) cross = rd16(r_off_members + (uint16_t)(m - 1) * 2);
         if (cross == s_room) cross = 0;
     }
