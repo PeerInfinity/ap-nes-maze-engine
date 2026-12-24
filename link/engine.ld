@@ -1,10 +1,9 @@
-/* ap-nes-maze-engine: MMC3, 32 KiB PRG laid out as fixed holes (layout.json).
- *   PRG bank 0  $8000-$9FFF  data slot (APMZ v1 bytes, written by the converter; empty here)
- *   PRG bank 1  $A000-$BFFF  code too (0.8.0, S8): functions marked BANK1 (section .prg_bank1). R7 = 1 is set once at
- *                            boot (mmc3_init, before any of them runs) and never changed, so it is as fixed as $C000
- *   PRG bank 2  $C000-$C03F  AP header slot (64 bytes, zero here; spec 2)
- *               $C040-$DFFF  } code + rodata (the fixed 16 KiB: never banked in PRG mode 0)
- *   PRG bank 3  $E000-$FFFF  }
+/* ap-nes-maze-engine: MMC3, 128 KiB PRG laid out as fixed holes (layout.json).
+ *   8 KiB banks 0-10   $8000-$9FFF  data slot (APMZ bytes, written by the converter; empty here): one bank shown at a time
+ *   bank 11 (code 1)   $A000-$BFFF  code: functions marked BANK1 (section .prg_bank1), shown but for the calls below
+ *   bank 12, 13        $A000-$BFFF  cold code: BANK2, BANK3 (.prg_bank2, .prg_bank3), mapped for the call
+ *   banks 14, 15       $C000-$C03F  AP header slot (64 bytes, zero here; spec 2)
+ *                      $C040-$FFFF  code + rodata (the fixed 16 KiB: never banked in PRG mode 0)
  * No CHR-ROM (0.3.0): 8 KiB of CHR-RAM, which the engine fills at boot from the data's CHR block.
  * FULL() pads every region, so the holes sit at fixed file offsets: file = 16 + prg_offset.
  * Based on the SDK's nes-mmc3 prg-rom-fixed.ld, with the single prg_rom region split. */

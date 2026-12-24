@@ -2,10 +2,10 @@
 
 A generic, data-driven NES maze engine (C, [llvm-mos](https://llvm-mos.org), MMC3) for
 AP-ready ROMs. The engine is built once into `engine.nes` with fixed, empty holes; a
-converter elsewhere writes a world's packed bytes (APMZ v7) into the data slot and its
+converter elsewhere writes a world's packed bytes (APMZ v8) into the data slot and its
 64-byte AP header into the header slot. Converting a world needs no C compiler.
 
-Status: **v0.16 (S22).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
+Status: **v0.17 (S23).** Walls, N/S/E/W and WAIT, rule gates (in-ROM bytecode interpreter,
 or host gate bits), the spec §6.1 boot/attach handshake, location checks (`loc_checked` /
 `loc_known`, §6.4), the item ring (§6.3), exits (EXIT_TAKEN, EXIT_PENDING and the host's
 ARRIVE / PARK / STAY, §6.2), the vanilla fallback (§8: no host → start at the start
@@ -154,6 +154,16 @@ An older engine would ignore the list without a word, so the feature `starting_i
 A strike marks the cells of the rocks it broke; it now walks only the overlay runs between the room's first rock and its last,
 found when the room loads.
 
+**v0.17 (S23, APMZ v8): data banks, an art set per room, 128 KiB** (⚖ the maintainer 2026-12-23). The data slot is 11 banks
+of 8 KiB, one shown at a time at $8000. Every bank starts with the same common tables at the same addresses (the header, items,
+gates, bytecode, looks, art sets: all that a step reads and that is not the room's), so a step switches nothing and costs the
+same as before. A room's record and all its tables lie in one bank, shown from its load to the next one. Bank 0 also holds what
+only the boot or a room load reads: the entrance table, the region table (bank and address of each room's record) and the CHR.
+An art set is 32 palette bytes, the 16 background ones while the room's lanes or pulls are armed, and a metatile table; a room
+names its set, the pause menu has its own (header 0x35), one CHR serves all. A shared world's owner map takes 4 bits a cell up
+to 15 regions, a byte a cell above. The mirror's item counts are written when a count changes, and the tokens are worked out
+only when a button or a lock moved. An engine before 0.17.0 refuses the data by its format number, and this one refuses format 7.
+
 ## Files
 
 | Path | What |
@@ -162,7 +172,7 @@ found when the room loads.
 | `tools/gen-layout.mjs` | `layout.json` → `build/layout.h` (C) + `build/layout.ld` (linker). |
 | `tools/emit-layout.mjs` | `build/engine.layout.json` = `layout.json` + the measured build (file offsets, PRG use, SHA-256). Checks the holes are empty and where the layout says. |
 | `src/engine.c` | The engine. Its step, gate check, interpreter and main loop (ring, checks, exits, vanilla, goal) are transcribed from the executable spec (below); every difference is marked `DIFFERS:`. |
-| `link/engine.ld` | 64 KiB MMC3 PRG (v0.10): bank 0 = data slot ($8000), bank 1 = code (`.prg_bank1`, v0.8), bank 2 = cold code (`.prg_bank2`, mapped at $A000 for the call), bank 3 = more cold code and the pulls (`.prg_bank3`, v0.14), banks 4-5 empty, $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
+| `link/engine.ld` | 128 KiB MMC3 PRG (v0.17): banks 0-10 = data slot (one shown at $8000), bank 11 = code (`.prg_bank1`, $A000), bank 12 = cold code (`.prg_bank2`, mapped at $A000 for the call), bank 13 = more cold code and the pulls (`.prg_bank3`), then $C000 = header slot, $C040–$FFFF = code. No CHR-ROM (8 KiB CHR-RAM, filled from the data at boot). |
 | `harness/diff.mjs` | The differential: jsnes runs the ROM, the oracle's `packedStepper.js` runs the same bytes; the debug mirror must equal it after every step. The inventory goes in through the item ring; exits raise EXIT_PENDING and are answered with ARRIVE. The fuller differential (sphere walks, random grants, PARK/STAY, vanilla) is Archipelago-CC's `scripts/nesrom/`. |
 | `scripts/check.sh` | The gate, identical locally and in CI. |
 | `scripts/fetch-oracle.sh` | The oracle files at `oracle.pin`. |

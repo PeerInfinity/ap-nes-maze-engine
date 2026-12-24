@@ -1,5 +1,5 @@
 /*
- * ap-nes-maze-engine v0.13 (S15): a generic, data-driven NES maze player.
+ * ap-nes-maze-engine: a generic, data-driven NES maze player.
  *
  * The executable spec is Archipelago-CC's frontend/modules/nesRom/packedStepper.js
  * (stepPacked, gateOpen, arrive, and since S3b the engine loop: createEngine,
@@ -7,7 +7,8 @@
  * The functions below are TRANSCRIBED from them; every place the C has to differ is
  * marked "DIFFERS:" and listed in the as-builts (S2, S3b).
  *
- * The world data is APMZ v7 (packWorld.js) in the data slot (PRG bank 0, $8000). Since v2 it carries
+ * The world data is APMZ v8 (packWorld.js) in the data slot: PRG banks 0 .. DATA_BANKS - 1, one of them shown at $8000 (v0.17,
+ * below). Since v2 it carries
  * the art (nesRom/chr.js): the palettes, the CHR tiles (copied to CHR-RAM at boot), the
  * metatile table and the looks of the fixed cells, gates, items and locations.
  * The mailbox protocol is spec v1.0: section 6.1 (boot, restore window), 6.2 (exits:
@@ -30,7 +31,7 @@
  * 8 px higher), so all of it shows inside the TV crop.
  *
  * v0.10 (S10, APMZ v6): SCROLLING. A room over one screen is shown through a 15 x 14 cell view that follows the player
- * (the camera section below); every cell's look is kept in a table in PRG-RAM; PRG is 64 KiB.
+ * (the camera section below); every cell's look is kept in a table in PRG-RAM; v0.17: PRG is 128 KiB.
  * The entries (⚖ the maintainer 2026-12-14 c99a6f27) are this room's usable actions, then Wait (always usable). A uses the
  * selected entry, Select picks the next one, and the pause menu lists them grouped with a '>' marker that the d-pad
  * moves (the selection). At a room load the selection stays if it is still an entry, else the first entry.
@@ -53,7 +54,15 @@
  * v0.13 (S15): ARROW TRAPS (packedStepper.js S15 section; the maze's armedTrapAt is the reference). A step that would end
  * on a lane cell while the room's trap group is armed is refused: the LAST test of a step, on the stance after it, with
  * the block it pushes where it goes. Nothing flies and nothing hurts. A lane is drawn red while armed and dark while
- * silent by its colour alone: the bg palettes are swapped (header 0x44), no cell is redrawn.
+ * silent by its colour alone: the bg palettes are swapped (the art set's second block), no cell is redrawn.
+ *
+ * v0.17 (S23, APMZ v8): DATA BANKS AND ART SETS. Every data bank starts with the same common tables at the same addresses:
+ * the header and all that a step reads and that is not the room's, so a step never switches. A room's record and tables lie
+ * in one bank, mapped by arrive_load_b2 and shown until the next load; only that load and the boot read what bank 0 alone
+ * has (entrances, regions, CHR). A room names its art set (palettes and metatiles, one CHR for all), taken when it is drawn;
+ * the menu has its own, taken when it opens. Nothing but map_data and map_a000 writes the mapper after boot, and never in the NMI.
+ * The debug mirror's counts are written when a count changes (set_count), and the tokens are worked out only when a button
+ * or a lock moved (tokens_stale): a big world's lists took an eighth of every frame.
  *
  * STUBBED (layout.json "features_stubbed"): persist (no persist bits in the data).
  */
@@ -61,8 +70,8 @@
 #include <neslib.h>
 #include "layout.h"
 
-/* ---- the APMZ v2 data (dataFormat.js / packWorld.js) ---- */
-extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld) */
+/* ---- the APMZ data (dataFormat.js / packWorld.js) ---- */
+extern const uint8_t data_slot[]; /* linker symbol at DATA_SLOT_ADDR (layout.ld): the data bank shown */
 #define D data_slot
 
 #define APMZ_HEADER_BYTES 64
@@ -170,8 +179,7 @@ static uint8_t tokens_stale; /* 0.17.0: the tokens must be worked out again thou
 /* v0.13 (S15): the room's arrow traps: one group a room (the converter refuses more): its token (0 = no trap), 1 = armed
  * while the token is NOT held, and whether the lanes are drawn armed */
 static uint8_t r_lane_token, r_lane_unless, lanes_armed;
-/* 0.14.0 (S17): pulls (LavaTraps; packedStepper.js pullStep). Header 0x46 = off_pulls: u8 n, n x (u16 the room's walls
- * offset, u16 its table); 0 = no room has a pull. A table: u8 traps, traps x PULL_ENTRY (u16 cell, u8 x, u8 y, u16 gate,
+/* 0.14.0 (S17): pulls (LavaTraps; packedStepper.js pullStep). The room record's table (v8), 0 = no pull: u8 traps, traps x PULL_ENTRY (u16 cell, u8 x, u8 y, u16 gate,
  * u16 the disc's bitset, u16 the range's bitset, u16 the special steps: u8 n, n x (u16 cell stepped onto, u8: bits 0-3 =
  * the directions that pass, 4-7 = those that yield)). The overlay entry (KIND_PULL) is the look only.
  * r_pulls, r_pull_n = the room's traps; pull_live = the first one's gate, which all of a room share (features.js refuses
@@ -182,8 +190,8 @@ static uint8_t r_lane_token, r_lane_unless, lanes_armed;
 #define ST_ARMED_BEFORE 0x39
 static uint16_t r_pulls;
 static uint8_t r_pull_n, pull_live;
-/* v5 (S9): the shared level world (header 0x40). The room's world (ARRIVE): its member table (u16 region ids) and owner
- * map (u8 member index per cell, 0 = no news), 0 = the room shares no world. A crossing in flight: the region it goes
+/* v5 (S9): the shared level world (v8: named by the room record): its member table (u16 region ids) and owner map (a member
+ * index per cell, 0 = no news; r_owner_bytes), 0 = the room shares no world. A crossing in flight: the region it goes
  * to and the exit the same step landed on (raised once the crossing is answered). */
 static uint16_t r_off_members, r_off_owner;
 static uint8_t r_owner_bytes; /* v8: the shared world has over 15 members: its owner map is a byte a cell */
